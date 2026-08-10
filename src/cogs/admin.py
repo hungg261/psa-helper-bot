@@ -40,7 +40,7 @@ class AdminCog(commands.Cog):
         logger.info("Hardware reboot initiated by owner.")
         await self.bot.close()
         try:
-            subprocess.run(["shutdown", "/r", "/t", "0"], check=True)
+            subprocess.run(["shutdown", "/r", "/f", "/t", "0"], check=True)
         except Exception as e:
             logger.error(f"Failed to restart hardware: {e}")
 
