@@ -8,3 +8,6 @@ env/
 
 .vscode/
 .idea/
+src/data/progress_bars.json
+
+*.bin
