@@ -13,7 +13,7 @@ from discord import app_commands
 ARCHIVE_PATH = os.getenv("ARCHIVE_PATH")
 GENERATOR_TIMEOUT = 5.0
 SOLUTION_TIMEOUT = 5.0
-CONCURRENCY_LIMITER = asyncio.Semaphore(10)
+CONCURRENCY_LIMITER = asyncio.Semaphore(3)
 
 
 def find_generator_problems(base_path: str) -> List[Dict[str, Any]]:
@@ -52,6 +52,7 @@ class PaginatedTestView(discord.ui.View):
         self.problem_name = problem_name
         self.current_page = 0
         self.total_pages = len(test_results)
+        self.message: Optional[discord.Message] = None
         self.update_buttons()
 
     def update_buttons(self):
@@ -61,7 +62,7 @@ class PaginatedTestView(discord.ui.View):
     def get_embed(self) -> discord.Embed:
         data = self.test_results[self.current_page]
         embed = discord.Embed(
-            title=f"Test Case {self.current_page + 1}/{self.total_pages} - {self.problem_name}",
+            title=f"Test {self.current_page + 1}/{self.total_pages} - {self.problem_name}",
             color=discord.Color.blue()
         )
 
@@ -80,6 +81,19 @@ class PaginatedTestView(discord.ui.View):
         embed.add_field(name="Input", value=f"```\n{inp}\n```" if inp else "*(empty)*", inline=False)
         embed.add_field(name="Output", value=f"```\n{out}\n```" if out else "*(empty)*", inline=False)
         return embed
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+
+        if self.message:
+            embed = self.get_embed()
+            embed.color = discord.Color.dark_grey()
+            embed.set_footer(text=":alarm_clock: Session expired. Run .gentest to start a new session.")
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except Exception:
+                pass
 
     @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -111,7 +125,7 @@ class SingleProblemSelect(discord.ui.Select):
             path_obj = item["path"]
             rel_parts = path_obj.parts[-3:] if len(path_obj.parts) >= 3 else path_obj.parts
             desc = "/".join(rel_parts)
-            
+
             options.append(
                 discord.SelectOption(
                     label=item["name"][:100],
@@ -121,29 +135,69 @@ class SingleProblemSelect(discord.ui.Select):
             )
 
         super().__init__(
-            placeholder="Select a problem to generate test(s)...",
+            placeholder="Select a problem...",
             min_values=1,
             max_values=1,
-            options=options
+            options=options,
+            row=0
         )
 
     async def callback(self, interaction: discord.Interaction):
         self.view.selected_problem_path = self.values[0]
-        await interaction.response.send_message(
-            "Problem selected. Click 'Generate Test' to proceed.",
-            ephemeral=True
+        await interaction.response.defer()
+
+
+class TestCountSelect(discord.ui.Select):
+    def __init__(self, default_count: int = 1):
+        options = [
+            discord.SelectOption(
+                label=f"{i} test case{'s' if i > 1 else ''}",
+                value=str(i),
+                default=(i == default_count)
+            )
+            for i in range(1, 11)
+        ]
+
+        super().__init__(
+            placeholder="Select test count (1-10)...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1
         )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.view.test_count = int(self.values[0])
+        await interaction.response.defer()
 
 
 class TestGeneratorView(discord.ui.View):
-    def __init__(self, problem_list: List[Dict[str, Any]], test_count: int):
-        super().__init__(timeout=180)
+    def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int):
+        super().__init__(timeout=300)
         self.selected_problem_path: Optional[str] = None
         self.problem_list = problem_list
-        self.test_count = test_count
+        self.test_count = max(1, min(10, initial_test_count))
+        self.message: Optional[discord.Message] = None
 
         if problem_list:
             self.add_item(SingleProblemSelect(problem_list))
+            self.add_item(TestCountSelect(default_count=self.test_count))
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+
+        if self.message:
+            try:
+                embed = self.message.embeds[0] if self.message.embeds else None
+                if embed:
+                    embed.color = discord.Color.dark_grey()
+                    embed.set_footer(text=":alarm_clock: Selection timed out. Run .gentest to start a new session.")
+                    await self.message.edit(embed=embed, view=self)
+                else:
+                    await self.message.edit(content=":alarm_clock: Selection timed out. Run .gentest again.", view=self)
+            except Exception:
+                pass
 
     @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=2)
     async def generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -156,20 +210,46 @@ class TestGeneratorView(discord.ui.View):
         await interaction.response.edit_message(view=self)
 
         status_msg = await interaction.followup.send(
-            "Request queued. Waiting for an execution slot...",
+            "```\nRequest queued. Waiting for an execution slot...\n```",
             wait=True
         )
 
         async with CONCURRENCY_LIMITER:
-            await status_msg.edit(content=f"Generating {self.test_count} test(s)...")
             await self.process_test_generation(status_msg)
 
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for item in self.children:
+            item.disabled = True
+
+        embed = interaction.message.embeds[0] if interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.red()
+            embed.description = ":x: Generation canceled by user."
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(content=":x: Generation canceled by user.", view=self)
+
+        self.stop()
+
     async def process_test_generation(self, status_msg: discord.WebhookMessage):
+        logs: List[str] = []
+
+        async def log_status(text: str):
+            logs.append(text)
+            display_text = "```\n" + "\n".join(logs[-10:]) + "\n```"
+            try:
+                await status_msg.edit(content=display_text)
+            except Exception:
+                pass
+
+        await log_status("Initializing...")
+
         prob_path = Path(self.selected_problem_path)
         json_path = prob_path / "problem.json"
 
         if not json_path.exists():
-            await status_msg.edit(content="Error: 'problem.json' no longer exists in target path.")
+            await log_status("Error: 'problem.json' no longer exists in target path.")
             return
 
         try:
@@ -179,7 +259,7 @@ class TestGeneratorView(discord.ui.View):
                 solution_file_rel = data.get("solution_file")
                 problem_name = data.get("problem_name", prob_path.name)
         except Exception as e:
-            await status_msg.edit(content=f"Error reading 'problem.json': {str(e)}")
+            await log_status(f"Error reading 'problem.json': {str(e)}")
             return
 
         gen_exe_path = None
@@ -207,10 +287,12 @@ class TestGeneratorView(discord.ui.View):
                     break
 
             if not cpp_path:
-                await status_msg.edit(content="Error: No 'gen.exe' found and no 'gen.cpp' available to compile.")
+                await log_status("Error: No 'gen.exe' found and no 'gen.cpp' available to compile.")
                 return
 
             gen_exe_target = cpp_path.with_suffix(".exe" if os.name == "nt" else "")
+            await log_status(f"Compiling generator...")
+
             compile_cmd = f"g++ -O2 \"{str(cpp_path)}\" -o \"{str(gen_exe_target)}\""
 
             try:
@@ -222,11 +304,12 @@ class TestGeneratorView(discord.ui.View):
                 _, stderr = await proc.communicate()
                 if proc.returncode != 0:
                     err_msg = stderr.decode('utf-8', errors='ignore')
-                    await status_msg.edit(content=f"Generator Compilation Error:\n```\n{err_msg[-1000:]}\n```")
+                    await log_status(f"Generator Compilation Error:\n{err_msg[-500:]}")
                     return
                 gen_exe_path = gen_exe_target
+                await log_status("Generator compiled successfully.")
             except Exception as e:
-                await status_msg.edit(content=f"System error during generator compilation: {str(e)}")
+                await log_status(f"System error during generator compilation: {str(e)}")
                 return
 
         sol_exe_path = None
@@ -237,6 +320,7 @@ class TestGeneratorView(discord.ui.View):
             else:
                 full_sol_src = prob_path / solution_file_rel
                 if full_sol_src.exists():
+                    await log_status(f"Compiling solution...")
                     compile_sol_cmd = f"g++ -O2 \"{str(full_sol_src)}\" -o \"{str(target_sol_exe)}\""
                     try:
                         proc = await asyncio.create_subprocess_shell(
@@ -247,14 +331,18 @@ class TestGeneratorView(discord.ui.View):
                         _, stderr = await proc.communicate()
                         if proc.returncode == 0:
                             sol_exe_path = target_sol_exe
+                            await log_status("Solution compiled successfully.")
+                        else:
+                            await log_status("Solution compilation failed. Proceeding without solution output.")
                     except Exception:
-                        pass
+                        await log_status("Error compiling solution. Proceeding without solution output.")
 
         parsed_args = shlex.split(generator_args_str)
         gen_name = gen_exe_path.name
 
         results = []
         for i in range(1, self.test_count + 1):
+            await log_status(f"Generating test case {i}/{self.test_count}...")
             seed = random.randint(1, 2147483647)
             exec_cmd = [str(gen_exe_path)] + parsed_args + [str(seed)]
             args_joined = " ".join(parsed_args)
@@ -329,22 +417,26 @@ class TestGeneratorView(discord.ui.View):
                 })
 
         if not results:
-            await status_msg.edit(content="Failed to generate any test cases.")
+            await log_status("Failed to generate any test cases.")
             return
 
+        await log_status("Finished! Rendering results...")
+        await asyncio.sleep(0.5)
+
         paginated_view = PaginatedTestView(results, problem_name)
-        await status_msg.edit(content=None, embed=paginated_view.get_embed(), view=paginated_view)
+        res_msg = await status_msg.edit(content=None, embed=paginated_view.get_embed(), view=paginated_view)
+        paginated_view.message = res_msg
 
 
 class TestGeneratorCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    async def execute_gentest_flow(self, ctx_or_interaction, test_count: int, query: Optional[str] = None):
-        if test_count < 1:
-            test_count = 1
-        elif test_count > 10:
-            test_count = 10
+    async def execute_gentest_flow(self, ctx_or_interaction, initial_count: int = 1, query: Optional[str] = None):
+        if initial_count < 1:
+            initial_count = 1
+        elif initial_count > 10:
+            initial_count = 10
 
         if isinstance(ctx_or_interaction, discord.Interaction):
             send_func = ctx_or_interaction.followup.send
@@ -374,15 +466,16 @@ class TestGeneratorCog(commands.Cog):
             await send_func(f"No generator-supported problems found matching query: '{query}'")
             return
 
-        view = TestGeneratorView(filtered_problems[:25], test_count)
+        view = TestGeneratorView(filtered_problems[:25], initial_count)
         
         embed = discord.Embed(
             title="Test Case Generator",
-            description=f"Found {len(filtered_problems)} problem(s) with generator support.\nRequested test count: **{test_count}**.\n\nSelect a problem from the dropdown below and click 'Generate Test'.",
+            description=f"Found **{len(filtered_problems)}** problem(s).\nSelect a problem, adjust test count if needed, then click **Generate Test**.",
             color=discord.Color.green()
         )
 
-        await send_func(embed=embed, view=view)
+        sent_msg = await send_func(embed=embed, view=view)
+        view.message = sent_msg
 
     @commands.command(name="gentest", aliases=["test"], help="Generate test cases for a problem")
     async def gentest_prefix(self, ctx: commands.Context, *, args: Optional[str] = None):
