@@ -1,8 +1,11 @@
 import os
 import sys
+import json
 import asyncio
 import logging
 import subprocess
+from pathlib import Path
+from typing import List, Dict, Any
 from discord.ext import commands
 
 logger = logging.getLogger(__name__)
@@ -29,11 +32,47 @@ class AdminCog(commands.Cog):
         except Exception as e:
             return -1, str(e)
 
+    def _find_generator_problems(self, base_path: str) -> List[Dict[str, Any]]:
+        valid_problems = []
+        base_dir = Path(base_path)
+        if not base_dir.exists():
+            return valid_problems
+
+        for root, dirs, files in os.walk(base_dir):
+            if "problem.json" in files:
+                json_path = Path(root) / "problem.json"
+                try:
+                    with open(json_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        if isinstance(data, dict) and data.get("generator_args"):
+                            valid_problems.append({
+                                "path": Path(root),
+                                "name": data.get("problem_name", Path(root).name),
+                                "generator_args": data["generator_args"],
+                                "solution_file": data.get("solution_file")
+                            })
+                except Exception:
+                    pass
+        return valid_problems
+
+    async def _compile_file(self, src_path: Path, target_exe: Path) -> bool:
+        cmd = f"g++ -O2 \"{str(src_path)}\" -o \"{str(target_exe)}\""
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            _, _ = await proc.communicate()
+            return proc.returncode == 0
+        except Exception:
+            return False
+
     @commands.group(name="admin", hidden=True, invoke_without_command=True)
     @commands.is_owner()
     async def admin_group(self, ctx: commands.Context):
         if ctx.invoked_subcommand is None:
-            await ctx.send(":warning: Invalid admin subcommand. Available options: shutdown, restart, hardwarerestart, update, clean.")
+            await ctx.send(":warning: Invalid admin subcommand. Available options: shutdown, restart, hardwarerestart, update, clean, compile.")
 
     @admin_group.command(name="shutdown", hidden=True)
     @commands.is_owner()
@@ -48,7 +87,7 @@ class AdminCog(commands.Cog):
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "pull")
         msg = out[:1900] if out else "No output"
-        await ctx.send(f":arrows_counterclockwise: **Pull ARCHIVE_PATH:**\n```\n{msg}\n```")
+        await ctx.send(f":arrows_counterclockwise: **Git Pull ARCHIVE_PATH:**\n```\n{msg}\n```")
 
     @admin_group.command(name="clean", hidden=True)
     @commands.is_owner()
@@ -56,12 +95,89 @@ class AdminCog(commands.Cog):
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "clean", "-dfX")
         msg = out[:1900] if out else "No output / already clean"
-        await ctx.send(f":broom: **Clean ARCHIVE_PATH:**\n```\n{msg}\n```")
+        await ctx.send(f":broom: **Git Clean ARCHIVE_PATH:**\n```\n{msg}\n```")
+
+    @admin_group.command(name="compile", hidden=True)
+    @commands.is_owner()
+    async def compile_all(self, ctx: commands.Context):
+        archive_path = os.getenv("ARCHIVE_PATH")
+        if not archive_path or not os.path.exists(archive_path):
+            await ctx.send(":x: ARCHIVE_PATH environment variable is not configured or path invalid.")
+            return
+
+        status_msg = await ctx.send(":gear: Scanning problems and initializing compilation batch...")
+
+        problems = self._find_generator_problems(archive_path)
+        if not problems:
+            await status_msg.edit(content=":warning: No valid problem directories with `generator_args` found.")
+            return
+
+        total_problems = len(problems)
+        gen_success = 0
+        gen_failed = 0
+        gen_skipped = 0
+        sol_success = 0
+        sol_failed = 0
+        sol_skipped = 0
+
+        exe_ext = ".exe" if os.name == "nt" else ""
+
+        for idx, prob in enumerate(problems, 1):
+            if idx % 5 == 0 or idx == total_problems:
+                try:
+                    await status_msg.edit(content=f":hammer_pick: Compiling... [{idx}/{total_problems}] problems processed.")
+                except Exception:
+                    pass
+
+            prob_path = prob["path"]
+
+            gen_cpp_path = None
+            possible_cpps = [
+                prob_path / "generators" / "gen.cpp",
+                prob_path / "gen.cpp"
+            ]
+            for p_cpp in possible_cpps:
+                if p_cpp.exists():
+                    gen_cpp_path = p_cpp
+                    break
+
+            if gen_cpp_path:
+                gen_exe_target = gen_cpp_path.with_suffix(exe_ext)
+                if await self._compile_file(gen_cpp_path, gen_exe_target):
+                    gen_success += 1
+                else:
+                    gen_failed += 1
+            else:
+                gen_skipped += 1
+
+            sol_file_rel = prob.get("solution_file")
+            if sol_file_rel:
+                sol_src = prob_path / sol_file_rel
+                if sol_src.exists() and sol_src.suffix.lower() in [".cpp", ".cc", ".cxx", ".c++"]:
+                    sol_exe_target = prob_path / f"solution{exe_ext}"
+                    if await self._compile_file(sol_src, sol_exe_target):
+                        sol_success += 1
+                    else:
+                        sol_failed += 1
+                else:
+                    sol_skipped += 1
+            else:
+                sol_skipped += 1
+
+        summary = (
+            f":white_check_mark: **Batch Compilation Completed**\n"
+            f"```\n"
+            f"Total problems scanned : {total_problems}\n"
+            f"Generators compiled    : {gen_success} success, {gen_failed} failed, {gen_skipped} skipped\n"
+            f"Solutions compiled     : {sol_success} success, {sol_failed} failed, {sol_skipped} skipped\n"
+            f"```"
+        )
+        await status_msg.edit(content=summary)
 
     @admin_group.command(name="restart", hidden=True)
     @commands.is_owner()
     async def restart(self, ctx: commands.Context):
-        await ctx.send(":arrows_counterclockwise: Pulling updates, then restarting...")
+        await ctx.send(":arrows_counterclockwise: Pulling updates for ARCHIVE_PATH & Bot repository, then restarting...")
         archive_path = os.getenv("ARCHIVE_PATH")
         if archive_path:
             _, out_archive = await self._run_git_cmd(archive_path, "pull")
