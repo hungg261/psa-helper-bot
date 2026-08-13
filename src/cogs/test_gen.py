@@ -89,7 +89,7 @@ class PaginatedTestView(discord.ui.View):
         if self.message:
             embed = self.get_embed()
             embed.color = discord.Color.dark_grey()
-            embed.set_footer(text=":alarm_clock: Session expired. Run .gentest to start a new session.")
+            embed.set_footer(text="Session expired.")
             try:
                 await self.message.edit(embed=embed, view=self)
             except Exception:
@@ -192,10 +192,10 @@ class TestGeneratorView(discord.ui.View):
                 embed = self.message.embeds[0] if self.message.embeds else None
                 if embed:
                     embed.color = discord.Color.dark_grey()
-                    embed.set_footer(text=":alarm_clock: Selection timed out. Run .gentest to start a new session.")
+                    embed.set_footer(text="Selection timed out.")
                     await self.message.edit(embed=embed, view=self)
                 else:
-                    await self.message.edit(content=":alarm_clock: Selection timed out. Run .gentest again.", view=self)
+                    await self.message.edit(content=":alarm_clock: Selection timed out.", view=self)
             except Exception:
                 pass
 
