@@ -1,0 +1,549 @@
+import os
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Set
+
+import discord
+from discord.ext import commands
+from discord import app_commands
+
+from services.problem_service import ProblemService
+from services.test_service import TestService
+from services.pdf_service import PDFService
+
+
+class ThrottledLogger:
+    def __init__(self, message: discord.WebhookMessage, interval: float = 1.5):
+        self.message = message
+        self.interval = interval
+        self.logs: List[str] = []
+        self.last_update: float = 0.0
+
+    async def log(self, text: str, force: bool = False):
+        self.logs.append(text)
+        now = time.time()
+
+        if force or (now - self.last_update >= self.interval):
+            self.last_update = now
+            await self.flush()
+
+    async def flush(self):
+        if not self.logs:
+            return
+        display_text = "```\n" + "\n".join(self.logs[-10:]) + "\n```"
+        try:
+            await self.message.edit(content=display_text)
+        except Exception:
+            pass
+
+
+class PaginatedTestView(discord.ui.View):
+    def __init__(self, test_results: List[Dict[str, Any]], problem_name: str):
+        super().__init__(timeout=300)
+        self.test_results = test_results
+        self.problem_name = problem_name
+        self.current_page = 0
+        self.total_pages = len(test_results)
+        self.message: Optional[discord.Message] = None
+        self.update_buttons()
+
+    def update_buttons(self):
+        self.prev_button.disabled = (self.current_page == 0)
+        self.next_button.disabled = (self.current_page == self.total_pages - 1)
+
+    def get_embed(self) -> discord.Embed:
+        data = self.test_results[self.current_page]
+        embed = discord.Embed(
+            title=f"Test Case {self.current_page + 1}/{self.total_pages} - {self.problem_name}",
+            color=discord.Color.blue()
+        )
+
+        if "error" in data and data["error"]:
+            embed.add_field(name="Error", value=f"```\n{data['error'][:1000]}\n```", inline=False)
+            return embed
+
+        inp = data.get("input", "")
+        out = data.get("output", "")
+
+        if len(inp) > 1000:
+            inp = inp[:1000] + "\n... (truncated)"
+        if len(out) > 1000:
+            out = out[:1000] + "\n... (truncated)"
+
+        embed.add_field(name="Input", value=f"```\n{inp}\n```" if inp else "*(empty)*", inline=False)
+        embed.add_field(name="Output", value=f"```\n{out}\n```" if out else "*(empty)*", inline=False)
+        return embed
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+
+        if self.message:
+            embed = self.get_embed()
+            embed.color = discord.Color.dark_grey()
+            embed.set_footer(text="Session expired.")
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self.update_buttons()
+            await interaction.response.edit_message(embed=self.get_embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.current_page < self.total_pages - 1:
+            self.current_page += 1
+            self.update_buttons()
+            await interaction.response.edit_message(embed=self.get_embed(), view=self)
+
+    @discord.ui.button(label="Seed", style=discord.ButtonStyle.primary)
+    async def seed_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = self.test_results[self.current_page]
+        seed_val = data.get("seed", "N/A")
+        cmd_str = data.get("cmd", "N/A")
+        msg = f"**Seed:** `{seed_val}`\n**Command:** `{cmd_str}`"
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class SingleProblemSelect(discord.ui.Select):
+    def __init__(self, problem_list: List[Dict[str, Any]]):
+        options = []
+        for item in problem_list[:25]:
+            path_obj = item["path"]
+            rel_parts = path_obj.parts[-3:] if len(path_obj.parts) >= 3 else path_obj.parts
+            desc = "/".join(rel_parts)
+
+            options.append(
+                discord.SelectOption(
+                    label=item["name"][:100],
+                    description=desc[-100:],
+                    value=str(path_obj)
+                )
+            )
+
+        super().__init__(
+            placeholder="Select a problem...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.view.selected_problem_path = self.values[0]
+        await interaction.response.defer()
+
+
+class TestCountSelect(discord.ui.Select):
+    def __init__(self, default_count: int = 1):
+        options = [
+            discord.SelectOption(
+                label=f"{i} Test Case{'s' if i > 1 else ''}",
+                value=str(i),
+                default=(i == default_count)
+            )
+            for i in range(1, 11)
+        ]
+
+        super().__init__(
+            placeholder="Select test count (1-10)...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.view.test_count = int(self.values[0])
+        await interaction.response.defer()
+
+
+class TestGeneratorView(discord.ui.View):
+    def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int, user_id: int, cog: "ProblemCog"):
+        super().__init__(timeout=300)
+        self.selected_problem_path: Optional[str] = None
+        self.problem_list = problem_list
+        self.test_count = max(1, min(10, initial_test_count))
+        self.user_id = user_id
+        self.cog = cog
+        self.message: Optional[discord.Message] = None
+        self._released = False
+
+        if problem_list:
+            self.add_item(SingleProblemSelect(problem_list))
+            self.add_item(TestCountSelect(default_count=self.test_count))
+
+    def release_user(self):
+        if not self._released:
+            self._released = True
+            self.cog.active_users.discard(self.user_id)
+
+    async def on_timeout(self):
+        self.release_user()
+        for item in self.children:
+            item.disabled = True
+
+        if self.message:
+            try:
+                embed = self.message.embeds[0] if self.message.embeds else None
+                if embed:
+                    embed.color = discord.Color.dark_grey()
+                    embed.set_footer(text="Selection timed out.")
+                    await self.message.edit(embed=embed, view=self)
+                else:
+                    await self.message.edit(content=":alarm_clock: Selection timed out.", view=self)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=2)
+    async def generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.selected_problem_path:
+            await interaction.response.send_message("Please select a problem first.", ephemeral=True)
+            return
+
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+
+        status_msg = await interaction.followup.send(
+            "```\nRequest queued. Waiting for execution slot...\n```",
+            wait=True
+        )
+
+        logger = ThrottledLogger(status_msg, interval=1.5)
+
+        try:
+            results = await TestService.generate_tests(
+                self.selected_problem_path,
+                self.test_count,
+                logger.log
+            )
+
+            if not results:
+                await logger.log("Failed to generate test cases.", force=True)
+                return
+
+            await logger.log("Finished! Rendering results...", force=True)
+            await asyncio.sleep(0.3)
+
+            prob_name = Path(self.selected_problem_path).name
+            paginated_view = PaginatedTestView(results, prob_name)
+            res_msg = await status_msg.edit(content=None, embed=paginated_view.get_embed(), view=paginated_view)
+            paginated_view.message = res_msg
+
+        finally:
+            self.release_user()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.release_user()
+        for item in self.children:
+            item.disabled = True
+
+        embed = interaction.message.embeds[0] if interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.red()
+            embed.description = ":x: Generation canceled by user."
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(content=":x: Generation canceled by user.", view=self)
+
+        self.stop()
+
+
+class PDFProblemSelect(discord.ui.Select):
+    def __init__(self, problem_paths: List[Path]):
+        options = []
+        for path in problem_paths[:25]:
+            rel_parts = path.parts[-3:] if len(path.parts) >= 3 else path.parts
+            options.append(
+                discord.SelectOption(
+                    label=path.name[:100],
+                    description="/".join(rel_parts)[-100:],
+                    value=str(path)
+                )
+            )
+
+        super().__init__(
+            placeholder="Select problem directories to compile (Max 10)...",
+            min_values=1,
+            max_values=min(10, len(options)),
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.view.selected_paths = self.values
+        await interaction.response.send_message(
+            f"Selected {len(self.values)} problem(s). Click 'Generate PDF' to proceed.",
+            ephemeral=True
+        )
+
+
+class PDFGeneratorView(discord.ui.View):
+    def __init__(self, problem_paths: List[Path], user_id: int, cog: "ProblemCog"):
+        super().__init__(timeout=180)
+        self.selected_paths: List[str] = []
+        self.problem_paths = problem_paths
+        self.user_id = user_id
+        self.cog = cog
+        self._released = False
+
+        if problem_paths:
+            self.add_item(PDFProblemSelect(problem_paths))
+
+    def release_user(self):
+        if not self._released:
+            self._released = True
+            self.cog.active_users.discard(self.user_id)
+
+    async def on_timeout(self):
+        self.release_user()
+
+    @discord.ui.button(label="Generate PDF", style=discord.ButtonStyle.primary, row=2)
+    async def generate_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.selected_paths:
+            await interaction.response.send_message("No problems selected from list.", ephemeral=True)
+            return
+
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+
+        status_msg = await interaction.followup.send(
+            f":gear: Compiling PDF for {len(self.selected_paths)} problem(s)...", 
+            wait=True
+        )
+
+        try:
+            selected_objs = [Path(p) for p in self.selected_paths]
+            success, pdf_file_path, msg = await PDFService.generate_pdf(selected_objs)
+
+            if success and pdf_file_path:
+                d_file = discord.File(fp=pdf_file_path, filename=Path(pdf_file_path).name)
+                await status_msg.edit(content=f":white_check_mark: {msg}", attachments=[d_file])
+                try:
+                    os.remove(pdf_file_path)
+                except Exception:
+                    pass
+            else:
+                await status_msg.edit(content=f":x: {msg}")
+        finally:
+            self.release_user()
+
+
+class ProblemDashboardView(discord.ui.View):
+    """View Bảng điều khiển trung tâm (Dashboard)."""
+    def __init__(self, cog: "ProblemCog", user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+
+    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.success, emoji="🧪", row=0)
+    async def test_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(":x: This dashboard is not for you.", ephemeral=True)
+            return
+        await self.cog._execute_gentest_flow(interaction, initial_count=1, query=None)
+
+    @discord.ui.button(label="Generate PDF", style=discord.ButtonStyle.primary, emoji="📄", row=0)
+    async def pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(":x: This dashboard is not for you.", ephemeral=True)
+            return
+        await self.cog._execute_genpdf_flow(interaction, query=None)
+
+    @discord.ui.button(label="Help & Commands", style=discord.ButtonStyle.secondary, emoji="💡", row=0)
+    async def help_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        help_embed = discord.Embed(
+            title="📖 Problem Control Center - Quick Guide",
+            description=(
+                "**Command Usage:**\n"
+                "• `.p` or `/p` : Open this Dashboard Control Center.\n"
+                "• `.p test [count] [query]` : Jump directly to Test Generator.\n"
+                "• `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
+                "**Features:**\n"
+                "• Auto-Retry Generator up to 3 times on Validator failure.\n"
+                "• Preserves raw bytes/EOLN for strict Testlib Validators."
+            ),
+            color=discord.Color.gold()
+        )
+        await interaction.response.send_message(embed=help_embed, ephemeral=True)
+
+
+class ProblemCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.active_users: Set[int] = set()
+
+    def check_user_active(self, user_id: int) -> bool:
+        return user_id in self.active_users
+
+    def _get_dashboard_embed(self) -> discord.Embed:
+        embed = discord.Embed(
+            title="🎯 Problem Control Center",
+            description="Welcome! Select an action below to manage problem statements or generate test cases.",
+            color=discord.Color.blurple()
+        )
+        embed.add_field(
+            name="🧪 Test Case Generator",
+            value="Build input/output tests with automatic compilation & validator verification.",
+            inline=False
+        )
+        embed.add_field(
+            name="📄 Statement PDF Compiler",
+            value="Search & compile LaTeX problem statements into PDF format.",
+            inline=False
+        )
+        embed.set_footer(text="Tip: You can also use direct subcommands like '.p test' or '.p pdf'")
+        return embed
+
+    @commands.group(name="p", aliases=["prob"], invoke_without_command=True)
+    async def problem_group(self, ctx: commands.Context):
+        if ctx.invoked_subcommand is None:
+            view = ProblemDashboardView(self, ctx.author.id)
+            embed = self._get_dashboard_embed()
+            await ctx.send(embed=embed, view=view)
+
+    @problem_group.command(name="test", aliases=["gentest"])
+    async def test_subcommand(self, ctx: commands.Context, *, args: Optional[str] = None):
+        count = 1
+        query = None
+        if args:
+            parts = args.split(maxsplit=1)
+            if parts[0].isdigit():
+                count = int(parts[0])
+                if len(parts) > 1:
+                    query = parts[1]
+            else:
+                query = args
+
+        await self._execute_gentest_flow(ctx, count, query)
+
+    @problem_group.command(name="pdf", aliases=["genpdf"])
+    async def pdf_subcommand(self, ctx: commands.Context, *, query: Optional[str] = None):
+        await self._execute_genpdf_flow(ctx, query)
+
+    @commands.command(name="gentest")
+    async def gentest_legacy(self, ctx: commands.Context, *, args: Optional[str] = None):
+        await self.test_subcommand(ctx, args=args)
+
+    @commands.command(name="genpdf")
+    async def genpdf_legacy(self, ctx: commands.Context, *, query: Optional[str] = None):
+        await self.pdf_subcommand(ctx, query=query)
+
+    p_slash = app_commands.Group(name="p", description="Problem archive management commands")
+
+    @p_slash.command(name="dashboard", description="Open the Problem Control Center Dashboard")
+    async def dashboard_slash(self, interaction: discord.Interaction):
+        view = ProblemDashboardView(self, interaction.user.id)
+        embed = self._get_dashboard_embed()
+        await interaction.response.send_message(embed=embed, view=view)
+
+    @p_slash.command(name="test", description="Generate test cases for a problem")
+    async def test_slash(self, interaction: discord.Interaction, count: Optional[int] = 1, query: Optional[str] = None):
+        await self._execute_gentest_flow(interaction, count if count else 1, query)
+
+    @p_slash.command(name="pdf", description="Generate statement PDF for problem(s)")
+    async def pdf_slash(self, interaction: discord.Interaction, query: Optional[str] = None):
+        await self._execute_genpdf_flow(interaction, query)
+
+    async def _execute_gentest_flow(self, ctx_or_interaction, initial_count: int, query: Optional[str]):
+        user_id = ctx_or_interaction.user.id if isinstance(ctx_or_interaction, discord.Interaction) else ctx_or_interaction.author.id
+
+        if isinstance(ctx_or_interaction, discord.Interaction):
+            if ctx_or_interaction.response.is_done():
+                send_func = ctx_or_interaction.followup.send
+            else:
+                send_func = ctx_or_interaction.followup.send
+                await ctx_or_interaction.response.defer(ephemeral=False)
+        else:
+            send_func = ctx_or_interaction.send
+
+        if self.check_user_active(user_id):
+            await send_func(":x: You already have an active process running. Please finish or cancel it first.")
+            return
+
+        archive_path = ProblemService.get_archive_path()
+        if not archive_path:
+            await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
+            return
+
+        all_problems = ProblemService.find_generator_problems(archive_path)
+        if not all_problems:
+            await send_func(":warning: No problem directories with valid 'generator_args' found.")
+            return
+
+        filtered = [
+            p for p in all_problems 
+            if not query or query.lower() in p["name"].lower() or query.lower() in str(p["path"]).lower()
+        ]
+
+        if not filtered:
+            await send_func(f":warning: No problems matching query: '{query}'")
+            return
+
+        self.active_users.add(user_id)
+        view = TestGeneratorView(filtered[:25], initial_count, user_id, self)
+
+        embed = discord.Embed(
+            title="Test Case Generator",
+            description=f"Found **{len(filtered)}** problem(s).\nSelect a problem, adjust test count, then click **Generate Test**.",
+            color=discord.Color.green()
+        )
+
+        sent_msg = await send_func(embed=embed, view=view)
+        view.message = sent_msg
+
+    async def _execute_genpdf_flow(self, ctx_or_interaction, query: Optional[str]):
+        user_id = ctx_or_interaction.user.id if isinstance(ctx_or_interaction, discord.Interaction) else ctx_or_interaction.author.id
+
+        if isinstance(ctx_or_interaction, discord.Interaction):
+            if ctx_or_interaction.response.is_done():
+                send_func = ctx_or_interaction.followup.send
+            else:
+                send_func = ctx_or_interaction.followup.send
+                await ctx_or_interaction.response.defer(ephemeral=False)
+        else:
+            send_func = ctx_or_interaction.send
+
+        if self.check_user_active(user_id):
+            await send_func(":x: You already have an active process running. Please finish or cancel it first.")
+            return
+
+        archive_path = ProblemService.get_archive_path()
+        if not archive_path:
+            await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
+            return
+
+        all_dirs = ProblemService.find_statement_directories(archive_path)
+        if not all_dirs:
+            await send_func(":warning: No directories containing 'statement.tex' found.")
+            return
+
+        filtered = [p for p in all_dirs if not query or query.lower() in str(p).lower()]
+        if not filtered:
+            await send_func(f":warning: No statement directories matching query: '{query}'")
+            return
+
+        self.active_users.add(user_id)
+        view = PDFGeneratorView(filtered[:25], user_id, self)
+
+        embed = discord.Embed(
+            title="Problem PDF Generator",
+            description=f"Found **{len(filtered)}** {'directory' if len(filtered) == 1 else 'directories'} with statement support.\nSelect up to 10 problems and click **Generate PDF**.",
+            color=discord.Color.blue()
+        )
+
+        await send_func(embed=embed, view=view)
+
+
+async def setup(bot):
+    cog = ProblemCog(bot)
+    await bot.add_cog(cog)
