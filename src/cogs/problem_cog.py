@@ -1,8 +1,11 @@
 import os
+import sys
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
+from logging.handlers import RotatingFileHandler
 from typing import List, Dict, Any, Optional, Set
 
 import discord
@@ -382,6 +385,89 @@ class ProblemCog(commands.Cog):
         self.bot = bot
         self.active_users: Set[int] = set()
 
+        self.data_dir = Path.cwd() / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+        self.log_dir = self.data_dir / "logs"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        self.logger = logging.getLogger("psa_helper_bot")
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+
+        formatter = logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+
+        if not self.logger.handlers:
+            file_handler = RotatingFileHandler(
+                self.log_dir / "bot.log",
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            file_handler.setLevel(logging.INFO)
+            self.logger.addHandler(file_handler)
+
+        discord_logger = logging.getLogger("discord")
+        discord_logger.setLevel(logging.INFO)
+        discord_logger.propagate = False
+        if not discord_logger.handlers:
+            discord_handler = RotatingFileHandler(
+                self.log_dir / "bot.log",
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            discord_handler.setFormatter(formatter)
+            discord_handler.setLevel(logging.INFO)
+            discord_logger.addHandler(discord_handler)
+
+        def _handle_exception(exc_type, exc_value, exc_traceback):
+            if issubclass(exc_type, KeyboardInterrupt):
+                sys.__excepthook__(exc_type, exc_value, exc_traceback)
+                return
+            self.logger.error("Unhandled exception", exc_info=(exc_type, exc_value, exc_traceback))
+            discord_logger.error("Unhandled exception", exc_info=(exc_type, exc_value, exc_traceback))
+
+        sys.excepthook = _handle_exception
+
+    async def run_external_command(self, command: str, *args: str, cwd: Optional[Path] = None, timeout: Optional[float] = None):
+        command_display = " ".join((command, *args))
+        self.logger.info("Running external command: %s", command_display)
+        process = await asyncio.create_subprocess_exec(
+            command,
+            *args,
+            cwd=str(cwd) if cwd else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            stdout_data, stderr_data = await asyncio.wait_for(
+                asyncio.gather(
+                    process.stdout.read() if process.stdout else asyncio.sleep(0, result=b""),
+                    process.stderr.read() if process.stderr else asyncio.sleep(0, result=b""),
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            process.kill()
+            self.logger.error("External command timed out: %s", command_display)
+            raise
+
+        stdout_text = stdout_data.decode("utf-8", errors="replace") if stdout_data else ""
+        stderr_text = stderr_data.decode("utf-8", errors="replace") if stderr_data else ""
+
+        if stdout_text:
+            self.logger.info("External command stdout: %s", stdout_text.rstrip())
+        if stderr_text:
+            self.logger.warning("External command stderr: %s", stderr_text.rstrip())
+
+        return process.returncode
+
     def check_user_active(self, user_id: int) -> bool:
         return user_id in self.active_users
 
@@ -406,6 +492,7 @@ class ProblemCog(commands.Cog):
 
     @commands.group(name="p", aliases=["prob"], invoke_without_command=True)
     async def problem_group(self, ctx: commands.Context):
+        self.logger.info("Problem group invoked by %s", ctx.author)
         if ctx.invoked_subcommand is None:
             view = ProblemDashboardView(self, ctx.author.id)
             embed = self._get_dashboard_embed()
@@ -413,6 +500,7 @@ class ProblemCog(commands.Cog):
 
     @problem_group.command(name="test", aliases=["gentest"])
     async def test_subcommand(self, ctx: commands.Context, *, args: Optional[str] = None):
+        self.logger.info("Test command invoked by %s: %s", ctx.author, args)
         count = 1
         query = None
         if args:
@@ -424,38 +512,61 @@ class ProblemCog(commands.Cog):
             else:
                 query = args
 
-        await self._execute_gentest_flow(ctx, count, query)
+        try:
+            await self._execute_gentest_flow(ctx, count, query)
+        except Exception:
+            self.logger.exception("Test command failed for %s", ctx.author)
+            raise
 
     @problem_group.command(name="pdf", aliases=["genpdf"])
     async def pdf_subcommand(self, ctx: commands.Context, *, query: Optional[str] = None):
-        await self._execute_genpdf_flow(ctx, query)
+        self.logger.info("PDF command invoked by %s: %s", ctx.author, query)
+        try:
+            await self._execute_genpdf_flow(ctx, query)
+        except Exception:
+            self.logger.exception("PDF command failed for %s", ctx.author)
+            raise
 
     @commands.command(name="gentest")
     async def gentest_legacy(self, ctx: commands.Context, *, args: Optional[str] = None):
+        self.logger.info("Legacy gentest invoked by %s: %s", ctx.author, args)
         await self.test_subcommand(ctx, args=args)
 
     @commands.command(name="genpdf")
     async def genpdf_legacy(self, ctx: commands.Context, *, query: Optional[str] = None):
+        self.logger.info("Legacy genpdf invoked by %s: %s", ctx.author, query)
         await self.pdf_subcommand(ctx, query=query)
 
     p_slash = app_commands.Group(name="p", description="Problem archive management commands")
 
     @p_slash.command(name="dashboard", description="Open the Problem Control Center Dashboard")
     async def dashboard_slash(self, interaction: discord.Interaction):
+        self.logger.info("Slash dashboard invoked by %s", interaction.user)
         view = ProblemDashboardView(self, interaction.user.id)
         embed = self._get_dashboard_embed()
         await interaction.response.send_message(embed=embed, view=view)
 
     @p_slash.command(name="test", description="Generate test cases for a problem")
     async def test_slash(self, interaction: discord.Interaction, count: Optional[int] = 1, query: Optional[str] = None):
-        await self._execute_gentest_flow(interaction, count if count else 1, query)
+        self.logger.info("Slash test invoked by %s: count=%s query=%s", interaction.user, count, query)
+        try:
+            await self._execute_gentest_flow(interaction, count if count else 1, query)
+        except Exception:
+            self.logger.exception("Slash test failed for %s", interaction.user)
+            raise
 
     @p_slash.command(name="pdf", description="Generate statement PDF for problem(s)")
     async def pdf_slash(self, interaction: discord.Interaction, query: Optional[str] = None):
-        await self._execute_genpdf_flow(interaction, query)
+        self.logger.info("Slash PDF invoked by %s: %s", interaction.user, query)
+        try:
+            await self._execute_genpdf_flow(interaction, query)
+        except Exception:
+            self.logger.exception("Slash PDF failed for %s", interaction.user)
+            raise
 
     async def _execute_gentest_flow(self, ctx_or_interaction, initial_count: int, query: Optional[str]):
         user_id = ctx_or_interaction.user.id if isinstance(ctx_or_interaction, discord.Interaction) else ctx_or_interaction.author.id
+        self.logger.info("Generating test flow for user %s initial_count=%s query=%s", user_id, initial_count, query)
 
         if isinstance(ctx_or_interaction, discord.Interaction):
             if ctx_or_interaction.response.is_done():
@@ -467,16 +578,19 @@ class ProblemCog(commands.Cog):
             send_func = ctx_or_interaction.send
 
         if self.check_user_active(user_id):
+            self.logger.warning("User %s already has an active process", user_id)
             await send_func(":x: You already have an active process running. Please finish or cancel it first.")
             return
 
         archive_path = ProblemService.get_archive_path()
         if not archive_path:
+            self.logger.error("ARCHIVE_PATH is not configured for user %s", user_id)
             await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
             return
 
         all_problems = ProblemService.find_generator_problems(archive_path)
         if not all_problems:
+            self.logger.warning("No generator problems found in archive path %s", archive_path)
             await send_func(":warning: No problem directories with valid 'generator_args' found.")
             return
 
@@ -486,6 +600,7 @@ class ProblemCog(commands.Cog):
         ]
 
         if not filtered:
+            self.logger.warning("No problems matched query '%s' for user %s", query, user_id)
             await send_func(f":warning: No problems matching query: '{query}'")
             return
 
@@ -503,6 +618,7 @@ class ProblemCog(commands.Cog):
 
     async def _execute_genpdf_flow(self, ctx_or_interaction, query: Optional[str]):
         user_id = ctx_or_interaction.user.id if isinstance(ctx_or_interaction, discord.Interaction) else ctx_or_interaction.author.id
+        self.logger.info("Generating PDF flow for user %s query=%s", user_id, query)
 
         if isinstance(ctx_or_interaction, discord.Interaction):
             if ctx_or_interaction.response.is_done():
@@ -514,21 +630,25 @@ class ProblemCog(commands.Cog):
             send_func = ctx_or_interaction.send
 
         if self.check_user_active(user_id):
+            self.logger.warning("User %s already has an active process", user_id)
             await send_func(":x: You already have an active process running. Please finish or cancel it first.")
             return
 
         archive_path = ProblemService.get_archive_path()
         if not archive_path:
+            self.logger.error("ARCHIVE_PATH is not configured for user %s", user_id)
             await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
             return
 
         all_dirs = ProblemService.find_statement_directories(archive_path)
         if not all_dirs:
+            self.logger.warning("No statement directories found in archive path %s", archive_path)
             await send_func(":warning: No directories containing 'statement.tex' found.")
             return
 
         filtered = [p for p in all_dirs if not query or query.lower() in str(p).lower()]
         if not filtered:
+            self.logger.warning("No statement directories matched query '%s' for user %s", query, user_id)
             await send_func(f":warning: No statement directories matching query: '{query}'")
             return
 
