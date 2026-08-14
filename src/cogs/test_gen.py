@@ -4,7 +4,7 @@ import asyncio
 import shlex
 import random
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Set
 
 import discord
 from discord.ext import commands
@@ -172,18 +172,27 @@ class TestCountSelect(discord.ui.Select):
 
 
 class TestGeneratorView(discord.ui.View):
-    def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int):
+    def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int, user_id: int, cog: "TestGeneratorCog"):
         super().__init__(timeout=300)
         self.selected_problem_path: Optional[str] = None
         self.problem_list = problem_list
         self.test_count = max(1, min(10, initial_test_count))
+        self.user_id = user_id
+        self.cog = cog
         self.message: Optional[discord.Message] = None
+        self._released = False
 
         if problem_list:
             self.add_item(SingleProblemSelect(problem_list))
             self.add_item(TestCountSelect(default_count=self.test_count))
 
+    def release_user(self):
+        if not self._released:
+            self._released = True
+            self.cog.active_users.discard(self.user_id)
+
     async def on_timeout(self):
+        self.release_user()
         for item in self.children:
             item.disabled = True
 
@@ -214,11 +223,15 @@ class TestGeneratorView(discord.ui.View):
             wait=True
         )
 
-        async with CONCURRENCY_LIMITER:
-            await self.process_test_generation(status_msg)
+        try:
+            async with CONCURRENCY_LIMITER:
+                await self.process_test_generation(status_msg)
+        finally:
+            self.release_user()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.release_user()
         for item in self.children:
             item.disabled = True
 
@@ -291,7 +304,7 @@ class TestGeneratorView(discord.ui.View):
                 return
 
             gen_exe_target = cpp_path.with_suffix(".exe" if os.name == "nt" else "")
-            await log_status(f"Compiling generator...")
+            await log_status("Compiling generator...")
 
             compile_cmd = f"g++ -O2 \"{str(cpp_path)}\" -o \"{str(gen_exe_target)}\""
 
@@ -320,7 +333,7 @@ class TestGeneratorView(discord.ui.View):
             else:
                 full_sol_src = prob_path / solution_file_rel
                 if full_sol_src.exists():
-                    await log_status(f"Compiling solution...")
+                    await log_status("Compiling solution...")
                     compile_sol_cmd = f"g++ -O2 \"{str(full_sol_src)}\" -o \"{str(target_sol_exe)}\""
                     try:
                         proc = await asyncio.create_subprocess_shell(
@@ -431,12 +444,10 @@ class TestGeneratorView(discord.ui.View):
 class TestGeneratorCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.active_users: Set[int] = set()
 
     async def execute_gentest_flow(self, ctx_or_interaction, initial_count: int = 1, query: Optional[str] = None):
-        if initial_count < 1:
-            initial_count = 1
-        elif initial_count > 10:
-            initial_count = 10
+        user_id = ctx_or_interaction.user.id if isinstance(ctx_or_interaction, discord.Interaction) else ctx_or_interaction.author.id
 
         if isinstance(ctx_or_interaction, discord.Interaction):
             send_func = ctx_or_interaction.followup.send
@@ -444,8 +455,17 @@ class TestGeneratorCog(commands.Cog):
         else:
             send_func = ctx_or_interaction.send
 
+        if user_id in self.active_users:
+            await send_func(":x: You already have an active generation process or selection session. Please finish or cancel it first.")
+            return
+
+        if initial_count < 1:
+            initial_count = 1
+        elif initial_count > 10:
+            initial_count = 10
+
         if not ARCHIVE_PATH:
-            await send_func("Error: ARCHIVE_PATH environment variable is not configured.")
+            await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
             return
 
         all_problems = find_generator_problems(ARCHIVE_PATH)
@@ -466,7 +486,9 @@ class TestGeneratorCog(commands.Cog):
             await send_func(f"No generator-supported problems found matching query: '{query}'")
             return
 
-        view = TestGeneratorView(filtered_problems[:25], initial_count)
+        self.active_users.add(user_id)
+
+        view = TestGeneratorView(filtered_problems[:25], initial_count, user_id, self)
         
         embed = discord.Embed(
             title="Test Case Generator",
