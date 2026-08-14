@@ -118,6 +118,7 @@ class PaginatedTestView(discord.ui.View):
 class SingleProblemSelect(discord.ui.Select):
     def __init__(self, problem_list: List[Dict[str, Any]]):
         options = []
+        is_single = (len(problem_list) == 1)
         for item in problem_list[:25]:
             path_obj = item["path"]
             rel_parts = path_obj.parts[-3:] if len(path_obj.parts) >= 3 else path_obj.parts
@@ -128,7 +129,7 @@ class SingleProblemSelect(discord.ui.Select):
                     label=item["name"][:100],
                     description=desc[-100:],
                     value=str(path_obj),
-                    default=len(problem_list) == 1
+                    default=is_single
                 )
             )
 
@@ -172,7 +173,11 @@ class TestCountSelect(discord.ui.Select):
 class TestGeneratorView(discord.ui.View):
     def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int, user_id: int, cog: "ProblemCog"):
         super().__init__(timeout=300)
-        self.selected_problem_path: Optional[str] = None
+        if len(problem_list) == 1:
+            self.selected_problem_path: Optional[str] = str(problem_list[0]["path"])
+        else:
+            self.selected_problem_path: Optional[str] = None
+
         self.problem_list = problem_list
         self.test_count = max(1, min(10, initial_test_count))
         self.user_id = user_id
@@ -265,13 +270,15 @@ class TestGeneratorView(discord.ui.View):
 class PDFProblemSelect(discord.ui.Select):
     def __init__(self, problem_paths: List[Path]):
         options = []
+        is_single = (len(problem_paths) == 1)
         for path in problem_paths[:25]:
             rel_parts = path.parts[-3:] if len(path.parts) >= 3 else path.parts
             options.append(
                 discord.SelectOption(
                     label=path.name[:100],
                     description="/".join(rel_parts)[-100:],
-                    value=str(path)
+                    value=str(path),
+                    default=is_single
                 )
             )
 
@@ -293,7 +300,11 @@ class PDFProblemSelect(discord.ui.Select):
 class PDFGeneratorView(discord.ui.View):
     def __init__(self, problem_paths: List[Path], user_id: int, cog: "ProblemCog"):
         super().__init__(timeout=180)
-        self.selected_paths: List[str] = []
+        if len(problem_paths) == 1:
+            self.selected_paths: List[str] = [str(problem_paths[0])]
+        else:
+            self.selected_paths: List[str] = []
+
         self.problem_paths = problem_paths
         self.user_id = user_id
         self.cog = cog
@@ -368,12 +379,12 @@ class ProblemDashboardView(discord.ui.View):
             title="📖 Problem Control Center - Quick Guide",
             description=(
                 "**Command Usage:**\n"
-                "* `.p` or `/p` : Open this Dashboard Control Center.\n"
-                "* `.p test [count] [query]` : Jump directly to Test Generator.\n"
-                "* `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
+                "• `.p` or `/p` : Open this Dashboard Control Center.\n"
+                "• `.p test [count] [query]` : Jump directly to Test Generator.\n"
+                "• `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
                 "**Features:**\n"
-                "* Auto-Retry Generator up to 3 times on Validator failure.\n"
-                "* Preserves raw bytes/EOLN for strict Testlib Validators."
+                "• Auto-Retry Generator up to 3 times on Validator failure.\n"
+                "• Preserves raw bytes/EOLN for strict Testlib Validators."
             ),
             color=discord.Color.gold()
         )
