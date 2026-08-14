@@ -24,6 +24,14 @@ async def load_extensions():
             await bot.load_extension(module_name)
             print(f"Loaded extension: {module_name}")
 
+@bot.command()
+@commands.is_owner()
+async def sync(ctx: commands.Context):
+    bot.tree.copy_global_to(guild=ctx.guild)
+    synced = await bot.tree.sync(guild=ctx.guild)
+    
+    await ctx.send(f"Synced {len(synced)} slash commands for this server.")
+
 async def main():
     async with bot:
         await load_extensions()
