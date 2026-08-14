@@ -168,7 +168,7 @@ class TestService:
                 for v_src in possible_val_sources:
                     if v_src.exists():
                         LOGGER.info("Compiling validator from %s", v_src)
-                        await log_callback(f"Compiling validator ({v_src.name})...")
+                        await log_callback(f"Compiling validator...")
                         success, _ = await cls.compile_cpp(v_src, target_val_exe)
                         if success:
                             val_exe_path = target_val_exe

@@ -72,12 +72,12 @@ class AdminCog(commands.Cog):
     @commands.is_owner()
     async def admin_group(self, ctx: commands.Context):
         if ctx.invoked_subcommand is None:
-            await ctx.send(":warning: Invalid admin subcommand. Available options: shutdown, restart, hardwarerestart, update, clean, compile.")
+            await ctx.send("Invalid admin subcommand.")
 
     @admin_group.command(name="shutdown", hidden=True)
     @commands.is_owner()
     async def shutdown(self, ctx: commands.Context):
-        await ctx.send(":wave: Shutting down the bot...")
+        await ctx.send("Shutting down the bot...")
         logger.info("Bot shutdown initiated by owner.")
         await self.bot.close()
 
@@ -87,7 +87,7 @@ class AdminCog(commands.Cog):
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "pull")
         msg = out[:1900] if out else "No output"
-        await ctx.send(f":arrows_counterclockwise: **Git Pull ARCHIVE_PATH:**\n```\n{msg}\n```")
+        await ctx.send(f"Git pull `ARCHIVE_PATH`:\n```\n{msg}\n```")
 
     @admin_group.command(name="clean", hidden=True)
     @commands.is_owner()
@@ -95,17 +95,17 @@ class AdminCog(commands.Cog):
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "clean", "-dfX")
         msg = out[:1900] if out else "No output / already clean"
-        await ctx.send(f":broom: **Git Clean ARCHIVE_PATH:**\n```\n{msg}\n```")
+        await ctx.send(f"Git clean `ARCHIVE_PATH`:\n```\n{msg}\n```")
 
     @admin_group.command(name="compile", hidden=True)
     @commands.is_owner()
     async def compile_all(self, ctx: commands.Context):
         archive_path = os.getenv("ARCHIVE_PATH")
         if not archive_path or not os.path.exists(archive_path):
-            await ctx.send(":x: ARCHIVE_PATH environment variable is not configured or path invalid.")
+            await ctx.send(":x: `ARCHIVE_PATH` environment variable is not configured or path invalid.")
             return
 
-        status_msg = await ctx.send(":gear: Scanning problems and initializing compilation batch...")
+        status_msg = await ctx.send("Scanning problems and initializing compilation batch...")
 
         problems = self._find_generator_problems(archive_path)
         if not problems:
@@ -125,7 +125,7 @@ class AdminCog(commands.Cog):
         for idx, prob in enumerate(problems, 1):
             if idx % 5 == 0 or idx == total_problems:
                 try:
-                    await status_msg.edit(content=f":hammer_pick: Compiling... [{idx}/{total_problems}] problems processed.")
+                    await status_msg.edit(content=f"Compiling... [{idx}/{total_problems}] problems processed.")
                 except Exception:
                     pass
 
@@ -177,7 +177,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="restart", hidden=True)
     @commands.is_owner()
     async def restart(self, ctx: commands.Context):
-        await ctx.send(":arrows_counterclockwise: Pulling updates for ARCHIVE_PATH & Bot repository, then restarting...")
+        await ctx.send("Pulling updates, then restarting...")
         archive_path = os.getenv("ARCHIVE_PATH")
         if archive_path:
             _, out_archive = await self._run_git_cmd(archive_path, "pull")
@@ -194,7 +194,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="hardwarerestart", aliases=["hwrestart"], hidden=True)
     @commands.is_owner()
     async def hardware_restart(self, ctx: commands.Context):
-        await ctx.send(":desktop: Initiating system reboot on host machine...")
+        await ctx.send("Initiating system reboot on host machine...")
         logger.info("Hardware reboot initiated by owner.")
         await self.bot.close()
         try:
