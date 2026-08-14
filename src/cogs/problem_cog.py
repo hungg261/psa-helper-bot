@@ -59,7 +59,7 @@ class PaginatedTestView(discord.ui.View):
     def get_embed(self) -> discord.Embed:
         data = self.test_results[self.current_page]
         embed = discord.Embed(
-            title=f"Test Case {self.current_page + 1}/{self.total_pages} - {self.problem_name}",
+            title=f"Test {self.current_page + 1}/{self.total_pages} - {self.problem_name}",
             color=discord.Color.blue()
         )
 
@@ -148,7 +148,7 @@ class TestCountSelect(discord.ui.Select):
     def __init__(self, default_count: int = 1):
         options = [
             discord.SelectOption(
-                label=f"{i} Test Case{'s' if i > 1 else ''}",
+                label=f"{i} test case{'s' if i != 1 else ''}",
                 value=str(i),
                 default=(i == default_count)
             )
