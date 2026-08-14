@@ -127,7 +127,8 @@ class SingleProblemSelect(discord.ui.Select):
                 discord.SelectOption(
                     label=item["name"][:100],
                     description=desc[-100:],
-                    value=str(path_obj)
+                    value=str(path_obj),
+                    default=len(problem_list) == 1
                 )
             )
 
@@ -342,7 +343,6 @@ class PDFGeneratorView(discord.ui.View):
 
 
 class ProblemDashboardView(discord.ui.View):
-    """View Bảng điều khiển trung tâm (Dashboard)."""
     def __init__(self, cog: "ProblemCog", user_id: int):
         super().__init__(timeout=180)
         self.cog = cog
@@ -368,12 +368,12 @@ class ProblemDashboardView(discord.ui.View):
             title="📖 Problem Control Center - Quick Guide",
             description=(
                 "**Command Usage:**\n"
-                "• `.p` or `/p` : Open this Dashboard Control Center.\n"
-                "• `.p test [count] [query]` : Jump directly to Test Generator.\n"
-                "• `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
+                "* `.p` or `/p` : Open this Dashboard Control Center.\n"
+                "* `.p test [count] [query]` : Jump directly to Test Generator.\n"
+                "* `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
                 "**Features:**\n"
-                "• Auto-Retry Generator up to 3 times on Validator failure.\n"
-                "• Preserves raw bytes/EOLN for strict Testlib Validators."
+                "* Auto-Retry Generator up to 3 times on Validator failure.\n"
+                "* Preserves raw bytes/EOLN for strict Testlib Validators."
             ),
             color=discord.Color.gold()
         )
