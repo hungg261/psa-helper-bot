@@ -72,7 +72,7 @@ class AdminCog(commands.Cog):
     @commands.is_owner()
     async def admin_group(self, ctx: commands.Context):
         if ctx.invoked_subcommand is None:
-            await ctx.send("Invalid admin subcommand.")
+            await ctx.send(":warning: Invalid admin subcommand.")
 
     @admin_group.command(name="shutdown", hidden=True)
     @commands.is_owner()
@@ -116,14 +116,15 @@ class AdminCog(commands.Cog):
         gen_success = 0
         gen_failed = 0
         gen_skipped = 0
+        val_success = 0
+        val_failed = 0
+        val_skipped = 0
         sol_success = 0
         sol_failed = 0
         sol_skipped = 0
 
-        exe_ext = ".exe" if os.name == "nt" else ""
-
         for idx, prob in enumerate(problems, 1):
-            if idx % 5 == 0 or idx == total_problems:
+            if idx % 3 == 0 or idx == total_problems:
                 try:
                     await status_msg.edit(content=f"Compiling... [{idx}/{total_problems}] problems processed.")
                 except Exception:
@@ -131,34 +132,44 @@ class AdminCog(commands.Cog):
 
             prob_path = prob["path"]
 
-            gen_cpp_path = None
-            possible_cpps = [
-                prob_path / "generators" / "gen.cpp",
-                prob_path / "gen.cpp"
-            ]
-            for p_cpp in possible_cpps:
-                if p_cpp.exists():
-                    gen_cpp_path = p_cpp
-                    break
-
-            if gen_cpp_path:
-                gen_exe_target = gen_cpp_path.with_suffix(exe_ext)
-                if await self._compile_file(gen_cpp_path, gen_exe_target):
-                    gen_success += 1
+            gen_cpp_path = prob_path / "gen.cpp"
+            if gen_cpp_path.exists():
+                gen_exe_target = prob_path / "gen.exe"
+                if gen_exe_target.exists():
+                    gen_skipped += 1
                 else:
-                    gen_failed += 1
+                    if await self._compile_file(gen_cpp_path, gen_exe_target):
+                        gen_success += 1
+                    else:
+                        gen_failed += 1
             else:
                 gen_skipped += 1
+
+            val_cpp_path = prob_path / "validator.cpp"
+            if val_cpp_path.exists():
+                val_exe_target = prob_path / "validator.exe"
+                if val_exe_target.exists():
+                    val_skipped += 1
+                else:
+                    if await self._compile_file(val_cpp_path, val_exe_target):
+                        val_success += 1
+                    else:
+                        val_failed += 1
+            else:
+                val_skipped += 1
 
             sol_file_rel = prob.get("solution_file")
             if sol_file_rel:
                 sol_src = prob_path / sol_file_rel
                 if sol_src.exists() and sol_src.suffix.lower() in [".cpp", ".cc", ".cxx", ".c++"]:
-                    sol_exe_target = prob_path / f"solution{exe_ext}"
-                    if await self._compile_file(sol_src, sol_exe_target):
-                        sol_success += 1
+                    sol_exe_target = prob_path / "solution.exe"
+                    if sol_exe_target.exists():
+                        sol_skipped += 1
                     else:
-                        sol_failed += 1
+                        if await self._compile_file(sol_src, sol_exe_target):
+                            sol_success += 1
+                        else:
+                            sol_failed += 1
                 else:
                     sol_skipped += 1
             else:
@@ -169,6 +180,7 @@ class AdminCog(commands.Cog):
             f"```\n"
             f"Total problems scanned : {total_problems}\n"
             f"Generators compiled    : {gen_success} success, {gen_failed} failed, {gen_skipped} skipped\n"
+            f"Validators compiled    : {val_success} success, {val_failed} failed, {val_skipped} skipped\n"
             f"Solutions compiled     : {sol_success} success, {sol_failed} failed, {sol_skipped} skipped\n"
             f"```"
         )
