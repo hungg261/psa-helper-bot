@@ -339,6 +339,22 @@ class PDFGeneratorView(discord.ui.View):
         finally:
             self.release_user()
 
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
+    async def cancel_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.release_user()
+        for item in self.children:
+            item.disabled = True
+
+        embed = interaction.message.embeds[0] if interaction.message.embeds else None
+        if embed:
+            embed.color = discord.Color.red()
+            embed.description = ":x: PDF generation canceled by user."
+            await interaction.response.edit_message(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(content=":x: PDF generation canceled by user.", view=self)
+
+        self.stop()
+
 
 class ProblemDashboardView(discord.ui.View):
     def __init__(self, cog: "ProblemCog", user_id: int):
