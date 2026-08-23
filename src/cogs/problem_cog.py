@@ -15,6 +15,7 @@ from discord import app_commands
 from services.problem_service import ProblemService
 from services.test_service import TestService
 from services.pdf_service import PDFService
+from ui.paginated_select import PaginatedSelectView
 
 
 class ThrottledLogger:
@@ -115,37 +116,6 @@ class PaginatedTestView(discord.ui.View):
         await interaction.response.send_message(msg, ephemeral=True)
 
 
-class SingleProblemSelect(discord.ui.Select):
-    def __init__(self, problem_list: List[Dict[str, Any]]):
-        options = []
-        is_single = (len(problem_list) == 1)
-        for item in problem_list[:25]:
-            path_obj = item["path"]
-            rel_parts = path_obj.parts[-3:] if len(path_obj.parts) >= 3 else path_obj.parts
-            desc = "/".join(rel_parts)
-
-            options.append(
-                discord.SelectOption(
-                    label=item["name"][:100],
-                    description=desc[-100:],
-                    value=str(path_obj),
-                    default=is_single
-                )
-            )
-
-        super().__init__(
-            placeholder="Select a problem...",
-            min_values=1,
-            max_values=1,
-            options=options,
-            row=0
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        self.view.selected_problem_path = self.values[0]
-        await interaction.response.defer()
-
-
 class TestCountSelect(discord.ui.Select):
     def __init__(self, default_count: int = 1):
         options = [
@@ -162,7 +132,7 @@ class TestCountSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
-            row=1
+            row=2
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -170,9 +140,18 @@ class TestCountSelect(discord.ui.Select):
         await interaction.response.defer()
 
 
-class TestGeneratorView(discord.ui.View):
+class TestGeneratorView(PaginatedSelectView):
     def __init__(self, problem_list: List[Dict[str, Any]], initial_test_count: int, user_id: int, cog: "ProblemCog"):
-        super().__init__(timeout=300)
+        problem_items = []
+        for item in problem_list:
+            path_obj = item["path"]
+            rel_parts = path_obj.parts[-3:] if len(path_obj.parts) >= 3 else path_obj.parts
+            problem_items.append({
+                "label": item["name"],
+                "description": "/".join(rel_parts),
+                "value": str(path_obj),
+            })
+
         if len(problem_list) == 1:
             self.selected_problem_path: Optional[str] = str(problem_list[0]["path"])
         else:
@@ -185,9 +164,18 @@ class TestGeneratorView(discord.ui.View):
         self.message: Optional[discord.Message] = None
         self._released = False
 
-        if problem_list:
-            self.add_item(SingleProblemSelect(problem_list))
+        super().__init__(
+            problem_items,
+            user_id,
+            placeholder="Select a problem...",
+            timeout=300,
+            on_select_callback=self._handle_problem_select,
+        )
+        if problem_items:
             self.add_item(TestCountSelect(default_count=self.test_count))
+
+    async def _handle_problem_select(self, value: str, interaction: discord.Interaction):
+        self.selected_problem_path = value
 
     def release_user(self):
         if not self._released:
@@ -211,24 +199,23 @@ class TestGeneratorView(discord.ui.View):
             except Exception:
                 pass
 
-    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=2)
+    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=3)
     async def generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self.selected_problem_path:
             await interaction.response.send_message("Please select a problem first.", ephemeral=True)
             return
 
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(view=self)
-
-        status_msg = await interaction.followup.send(
-            "```\nRequest queued. Waiting for execution slot...\n```",
-            wait=True
-        )
-
-        logger = ThrottledLogger(status_msg, interval=1.5)
-
         try:
+            for item in self.children:
+                item.disabled = True
+            await interaction.response.edit_message(view=self)
+
+            status_msg = await interaction.followup.send(
+                "```\nRequest queued. Waiting for execution slot...\n```",
+                wait=True
+            )
+
+            logger = ThrottledLogger(status_msg, interval=1.5)
             results = await TestService.generate_tests(
                 self.selected_problem_path,
                 self.test_count,
@@ -250,7 +237,7 @@ class TestGeneratorView(discord.ui.View):
         finally:
             self.release_user()
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=3)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.release_user()
         for item in self.children:
@@ -616,7 +603,7 @@ class ProblemCog(commands.Cog):
             return
 
         self.active_users.add(user_id)
-        view = TestGeneratorView(filtered[:25], initial_count, user_id, self)
+        view = TestGeneratorView(filtered, initial_count, user_id, self)
 
         embed = discord.Embed(
             title="Test Case Generator",
