@@ -1,6 +1,21 @@
+import sys
 import math
 import subprocess
 from datetime import datetime
+
+
+def get_python_info():
+    py_version = sys.version.split()[0]
+    return f"**Python Version:** `v{py_version}`"
+
+
+def get_gcc_info():
+    try:
+        output = subprocess.check_output("g++ --version", shell=True, stderr=subprocess.STDOUT).decode('utf-8')
+        first_line = output.split('\n')[0]
+        return f"```\n{first_line}\n```"
+    except Exception:
+        return "g++ command not found or failed to execute."
 
 
 def get_server_info():
@@ -43,3 +58,16 @@ def get_server_info():
         )
     except Exception:
         return "Failed to retrieve server information."
+
+
+def get_latex_info():
+    try:
+        raw_output = subprocess.check_output("tex --version", shell=True, stderr=subprocess.STDOUT).decode('utf-8').strip()
+        return (
+            f"**LATEX INFO**\n"
+            f"```\n"
+            f"{raw_output}\n"
+            f"```"
+        )
+    except Exception:
+        return "Failed to retrieve LaTeX information."

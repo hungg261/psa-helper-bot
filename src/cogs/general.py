@@ -1,11 +1,10 @@
 import re
-import sys
 import subprocess
 
 import discord
 from discord.ext import commands
 
-from services.general_service import get_server_info
+from services.general_service import get_server_info, get_python_info, get_gcc_info, get_latex_info
 
 class General(commands.Cog):
     def __init__(self, bot):
@@ -33,6 +32,12 @@ class General(commands.Cog):
             style=discord.ButtonStyle.primary,
             custom_id="btn_gcc_version"
         )
+
+        btn_latex = discord.ui.Button(
+            label="LaTeX Version",
+            style=discord.ButtonStyle.primary,
+            custom_id="btn_latex_info"
+        )
         
         btn_host = discord.ui.Button(
             label="Host Info",
@@ -48,16 +53,16 @@ class General(commands.Cog):
 
         async def button_callback(interaction: discord.Interaction):
             if interaction.data["custom_id"] == "btn_py_version":
-                py_version = sys.version.split()[0]
-                await interaction.response.send_message(f"**Python Version:** `v{py_version}`", ephemeral=True)
+                info_text = get_python_info()
+                await interaction.response.send_message(info_text, ephemeral=True)
 
             elif interaction.data["custom_id"] == "btn_gcc_version":
-                try:
-                    output = subprocess.check_output("g++ --version", shell=True, stderr=subprocess.STDOUT).decode('utf-8')
-                    first_line = output.split('\n')[0]
-                    await interaction.response.send_message(f"```\n{first_line}\n```", ephemeral=True)
-                except Exception:
-                    await interaction.response.send_message("g++ command not found or failed to execute.", ephemeral=True)
+                info_text = get_gcc_info()
+                await interaction.response.send_message(info_text, ephemeral=True)
+
+            elif interaction.data["custom_id"] == "btn_latex_info":
+                latex_text = get_latex_info()
+                await interaction.response.send_message(latex_text, ephemeral=True)
                     
             elif interaction.data["custom_id"] == "btn_host_info":
                 info_text = get_server_info()
@@ -82,16 +87,19 @@ class General(commands.Cog):
 
         btn_py.callback = button_callback
         btn_gcc.callback = button_callback
+        btn_latex.callback = button_callback
         btn_host.callback = button_callback
         btn_net.callback = button_callback
 
         view = discord.ui.View(timeout=60)
         view.add_item(btn_py)
         view.add_item(btn_gcc)
+        view.add_item(btn_latex)
         view.add_item(btn_host)
         view.add_item(btn_net)
 
         await ctx.send("Select an option below to view system details:", view=view)
+
     
     @commands.command(name="say", help="Make the bot say something (Owner only)", hidden=True)
     @commands.is_owner()
