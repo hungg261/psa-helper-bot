@@ -3,6 +3,7 @@ import sys
 import asyncio
 import json
 import logging
+import random
 import time
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
@@ -255,9 +256,10 @@ class TestGeneratorView(PaginatedSelectView):
 
 
 class PDFProblemSelect(discord.ui.Select):
-    def __init__(self, problem_paths: List[Path]):
+    def __init__(self, problem_paths: List[Path], selected_paths: Optional[List[str]] = None):
         options = []
         is_single = (len(problem_paths) == 1)
+        selected = set(selected_paths or [])
         for path in problem_paths[:25]:
             rel_parts = path.parts[-3:] if len(path.parts) >= 3 else path.parts
             options.append(
@@ -265,7 +267,7 @@ class PDFProblemSelect(discord.ui.Select):
                     label=path.name[:100],
                     description="/".join(rel_parts)[-100:],
                     value=str(path),
-                    default=is_single
+                    default=is_single or str(path) in selected
                 )
             )
 
@@ -278,6 +280,7 @@ class PDFProblemSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         self.view.selected_paths = self.values
+        self.view.update_random_button()
         await interaction.response.send_message(
             f"Selected {len(self.values)} problem(s). Click 'Generate PDF' to proceed.",
             ephemeral=True
@@ -298,12 +301,26 @@ class PDFGeneratorView(discord.ui.View):
         self._released = False
 
         if problem_paths:
-            self.add_item(PDFProblemSelect(problem_paths))
+            self.add_item(PDFProblemSelect(problem_paths, self.selected_paths))
+        self.update_random_button()
 
     def release_user(self):
         if not self._released:
             self._released = True
             self.cog.active_users.discard(self.user_id)
+
+    def update_random_button(self):
+        for item in self.children:
+            if isinstance(item, discord.ui.Button) and item.label == "Random":
+                item.disabled = len(self.selected_paths) >= 10 or len(self.selected_paths) >= len(self.problem_paths)
+                break
+
+    def refresh_problem_select(self):
+        for item in self.children:
+            if isinstance(item, PDFProblemSelect):
+                self.remove_item(item)
+                break
+        self.add_item(PDFProblemSelect(self.problem_paths, self.selected_paths))
 
     async def on_timeout(self):
         self.release_user()
@@ -338,6 +355,22 @@ class PDFGeneratorView(discord.ui.View):
                 await status_msg.edit(content=f":x: {msg}")
         finally:
             self.release_user()
+
+    @discord.ui.button(label="Random", style=discord.ButtonStyle.secondary, row=2)
+    async def random_button_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
+        available_paths = [
+            str(path) for path in self.problem_paths
+            if str(path) not in self.selected_paths
+        ]
+        if not available_paths or len(self.selected_paths) >= 10:
+            self.update_random_button()
+            await interaction.response.edit_message(view=self)
+            return
+
+        self.selected_paths.append(random.choice(available_paths))
+        self.refresh_problem_select()
+        self.update_random_button()
+        await interaction.response.edit_message(view=self)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
     async def cancel_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
