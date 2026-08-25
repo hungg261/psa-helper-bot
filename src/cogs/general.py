@@ -1,5 +1,11 @@
+import re
+import sys
+import subprocess
+
 import discord
 from discord.ext import commands
+
+from services.general_service import get_server_info
 
 class General(commands.Cog):
     def __init__(self, bot):
@@ -14,6 +20,79 @@ class General(commands.Cog):
         latency = round(self.bot.latency * 1000)
         await ctx.send(f"Pong! Latency: {latency}ms")
 
+    @commands.command(name="info", help="Show system interaction menu")
+    async def info(self, ctx: commands.Context):
+        btn_py = discord.ui.Button(
+            label="Python Version",
+            style=discord.ButtonStyle.primary,
+            custom_id="btn_py_version"
+        )
+        
+        btn_gcc = discord.ui.Button(
+            label="GCC Version",
+            style=discord.ButtonStyle.primary,
+            custom_id="btn_gcc_version"
+        )
+        
+        btn_host = discord.ui.Button(
+            label="Host Info",
+            style=discord.ButtonStyle.secondary,
+            custom_id="btn_host_info"
+        )
+
+        btn_net = discord.ui.Button(
+            label="Network Info",
+            style=discord.ButtonStyle.success,
+            custom_id="btn_net_info"
+        )
+
+        async def button_callback(interaction: discord.Interaction):
+            if interaction.data["custom_id"] == "btn_py_version":
+                py_version = sys.version.split()[0]
+                await interaction.response.send_message(f"**Python Version:** `v{py_version}`", ephemeral=True)
+
+            elif interaction.data["custom_id"] == "btn_gcc_version":
+                try:
+                    output = subprocess.check_output("g++ --version", shell=True, stderr=subprocess.STDOUT).decode('utf-8')
+                    first_line = output.split('\n')[0]
+                    await interaction.response.send_message(f"```\n{first_line}\n```", ephemeral=True)
+                except Exception:
+                    await interaction.response.send_message("g++ command not found or failed to execute.", ephemeral=True)
+                    
+            elif interaction.data["custom_id"] == "btn_host_info":
+                info_text = get_server_info()
+                await interaction.response.send_message(info_text, ephemeral=True)
+
+            elif interaction.data["custom_id"] == "btn_net_info":
+                try:
+                    ping_output = subprocess.check_output("ping 8.8.8.8 -n 1", shell=True).decode('utf-8')
+                    ping_match = re.search(r"Average = (\d+)ms", ping_output)
+                    net_ping = f"{ping_match.group(1)}ms" if ping_match else "Unknown"
+                    
+                    api_latency = round(self.bot.latency * 1000)
+                    
+                    net_text = (
+                        f"**NETWORK INFO**\n"
+                        f"* Discord API Latency: {api_latency}ms\n"
+                        f"* WAN Target Latency (8.8.8.8): {net_ping}"
+                    )
+                    await interaction.response.send_message(net_text, ephemeral=True)
+                except Exception:
+                    await interaction.response.send_message("Failed to retrieve network statistics.", ephemeral=True)
+
+        btn_py.callback = button_callback
+        btn_gcc.callback = button_callback
+        btn_host.callback = button_callback
+        btn_net.callback = button_callback
+
+        view = discord.ui.View(timeout=60)
+        view.add_item(btn_py)
+        view.add_item(btn_gcc)
+        view.add_item(btn_host)
+        view.add_item(btn_net)
+
+        await ctx.send("Select an option below to view system details:", view=view)
+    
     @commands.command(name="say", help="Make the bot say something (Owner only)", hidden=True)
     @commands.is_owner()
     async def say(self, ctx: commands.Context, *, message: str):
