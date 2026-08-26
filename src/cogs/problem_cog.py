@@ -5,6 +5,8 @@ import json
 import logging
 import random
 import time
+import tempfile
+import zipfile
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 from typing import List, Dict, Any, Optional, Set
@@ -53,6 +55,24 @@ class PaginatedTestView(discord.ui.View):
         self.total_pages = len(test_results)
         self.message: Optional[discord.Message] = None
         self.update_buttons()
+
+    def create_zip(self) -> Optional[str]:
+        valid_results = [result for result in self.test_results if not result.get("error")]
+        if not valid_results:
+            return None
+
+        temp_file = tempfile.NamedTemporaryFile(
+            prefix=f"{self.problem_name}_tests_",
+            suffix=".zip",
+            delete=False,
+        )
+        zip_path = Path(temp_file.name)
+        temp_file.close()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for index, result in enumerate(valid_results, start=1):
+                archive.writestr(f"test_{index:02d}.in", result.get("input", ""))
+                archive.writestr(f"test_{index:02d}.out", result.get("output", ""))
+        return str(zip_path)
 
     def update_buttons(self):
         self.prev_button.disabled = (self.current_page == 0)
@@ -115,7 +135,6 @@ class PaginatedTestView(discord.ui.View):
         cmd_str = data.get("cmd", "N/A")
         msg = f"**Seed:** `{seed_val}`\n**Command:** `{cmd_str}`"
         await interaction.response.send_message(msg, ephemeral=True)
-
 
 class TestCountSelect(discord.ui.Select):
     def __init__(self, default_count: int = 1):
@@ -200,8 +219,7 @@ class TestGeneratorView(PaginatedSelectView):
             except Exception:
                 pass
 
-    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=3)
-    async def generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _generate_tests(self, interaction: discord.Interaction, export_zip: bool):
         if not self.selected_problem_path:
             await interaction.response.send_message("Please select a problem first.", ephemeral=True)
             return
@@ -227,16 +245,43 @@ class TestGeneratorView(PaginatedSelectView):
                 await logger.log("Failed to generate test cases.", force=True)
                 return
 
+            problem_name = Path(self.selected_problem_path).name
+            result_view = PaginatedTestView(results, problem_name)
+            if export_zip:
+                zip_path = result_view.create_zip()
+                if not zip_path:
+                    await logger.log("No successful test cases are available to export.", force=True)
+                    return
+                try:
+                    await status_msg.edit(
+                        content=f"Test files for **{problem_name}**.",
+                        attachments=[discord.File(zip_path, filename=Path(zip_path).name)],
+                    )
+                finally:
+                    try:
+                        os.remove(zip_path)
+                    except OSError:
+                        pass
+                return
+
             await logger.log("Finished! Rendering results...", force=True)
             await asyncio.sleep(0.3)
-
-            prob_name = Path(self.selected_problem_path).name
-            paginated_view = PaginatedTestView(results, prob_name)
-            res_msg = await status_msg.edit(content=None, embed=paginated_view.get_embed(), view=paginated_view)
-            paginated_view.message = res_msg
-
+            result_message = await status_msg.edit(
+                content=None,
+                embed=result_view.get_embed(),
+                view=result_view,
+            )
+            result_view.message = result_message
         finally:
             self.release_user()
+
+    @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=3)
+    async def generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._generate_tests(interaction, export_zip=False)
+
+    @discord.ui.button(label="ZIP", style=discord.ButtonStyle.success, row=3)
+    async def zip_generate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._generate_tests(interaction, export_zip=True)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=3)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
