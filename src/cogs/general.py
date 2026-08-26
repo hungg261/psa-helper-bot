@@ -1,10 +1,13 @@
 import re
 import subprocess
+import logging
 
 import discord
 from discord.ext import commands
 
 from services.general_service import get_server_info, get_python_info, get_gcc_info, get_latex_info
+
+logger = logging.getLogger("psa_helper_bot")
 
 class General(commands.Cog):
     def __init__(self, bot):
@@ -13,14 +16,17 @@ class General(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         print("General cog loaded successfully.")
+        logger.info("General cog loaded successfully")
 
     @commands.command(name="ping", help="Check the bot latency")
     async def ping(self, ctx: commands.Context):
+        logger.info("Ping command invoked by %s", ctx.author)
         latency = round(self.bot.latency * 1000)
         await ctx.send(f"Pong! Latency: {latency}ms")
 
     @commands.command(name="info", help="Show system interaction menu")
     async def info(self, ctx: commands.Context):
+        logger.info("Info command invoked by %s", ctx.author)
         btn_py = discord.ui.Button(
             label="Python Version",
             style=discord.ButtonStyle.primary,
@@ -52,25 +58,30 @@ class General(commands.Cog):
         )
 
         async def button_callback(interaction: discord.Interaction):
-            if interaction.data["custom_id"] == "btn_py_version":
+            custom_id = interaction.data["custom_id"]
+            logger.info("Info button %s invoked by %s", custom_id, interaction.user)
+            if custom_id == "btn_py_version":
                 info_text = get_python_info()
                 await interaction.response.send_message(info_text, ephemeral=True)
 
-            elif interaction.data["custom_id"] == "btn_gcc_version":
+            elif custom_id == "btn_gcc_version":
                 info_text = get_gcc_info()
                 await interaction.response.send_message(info_text, ephemeral=True)
 
-            elif interaction.data["custom_id"] == "btn_latex_info":
+            elif custom_id == "btn_latex_info":
                 latex_text = get_latex_info()
                 await interaction.response.send_message(latex_text, ephemeral=True)
                     
-            elif interaction.data["custom_id"] == "btn_host_info":
+            elif custom_id == "btn_host_info":
                 info_text = get_server_info()
                 await interaction.response.send_message(info_text, ephemeral=True)
 
-            elif interaction.data["custom_id"] == "btn_net_info":
+            elif custom_id == "btn_net_info":
                 try:
-                    ping_output = subprocess.check_output("ping 8.8.8.8 -n 1", shell=True).decode('utf-8')
+                    command = ["ping", "8.8.8.8", "-n", "1"]
+                    logger.info("Running network diagnostic: %s", " ".join(command))
+                    ping_output = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT)
+                    logger.info("Network diagnostic output:\n%s", ping_output.strip())
                     ping_match = re.search(r"Average = (\d+)ms", ping_output)
                     net_ping = f"{ping_match.group(1)}ms" if ping_match else "Unknown"
                     
@@ -83,6 +94,7 @@ class General(commands.Cog):
                     )
                     await interaction.response.send_message(net_text, ephemeral=True)
                 except Exception:
+                    logger.exception("Network diagnostic failed")
                     await interaction.response.send_message("Failed to retrieve network statistics.", ephemeral=True)
 
         btn_py.callback = button_callback
@@ -104,6 +116,7 @@ class General(commands.Cog):
     @commands.command(name="say", help="Make the bot say something (Owner only)", hidden=True)
     @commands.is_owner()
     async def say(self, ctx: commands.Context, *, message: str):
+        logger.info("Say command invoked by %s", ctx.author)
         try:
             await ctx.message.delete()
         except discord.Forbidden:

@@ -5,8 +5,9 @@ import logging
 import shlex
 import random
 from pathlib import Path
-from logging.handlers import RotatingFileHandler
 from typing import List, Dict, Any, Optional, Callable, Awaitable
+
+from services.command_runner import run_command
 
 GENERATOR_TIMEOUT = 5.0
 SOLUTION_TIMEOUT = 5.0
@@ -15,48 +16,21 @@ MAX_VALIDATOR_RETRIES = 3
 CONCURRENCY_LIMITER = asyncio.Semaphore(3)
 
 
-def _get_logger() -> logging.Logger:
-    data_dir = Path.cwd() / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    log_dir = data_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("psa_helper_bot")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    log_path = log_dir / "bot.log"
-    if not any(isinstance(handler, RotatingFileHandler) and getattr(handler, "baseFilename", None) == str(log_path) for handler in logger.handlers):
-        handler = RotatingFileHandler(log_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-        handler.setLevel(logging.INFO)
-        logger.addHandler(handler)
-
-    return logger
-
-
-LOGGER = _get_logger()
+LOGGER = logging.getLogger("psa_helper_bot")
 
 
 class TestService:
     @staticmethod
     async def compile_cpp(src_path: Path, target_exe: Path) -> tuple[bool, str]:
-        cmd = f"g++ -O2 \"{str(src_path)}\" -o \"{str(target_exe)}\""
+        command = ["g++", "-O2", str(src_path), "-o", str(target_exe)]
         LOGGER.info("Compiling C++ source: %s -> %s", src_path, target_exe)
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode == 0:
+            return_code, _, stderr = await run_command(command)
+            if return_code == 0:
                 LOGGER.info("Compilation succeeded for %s", src_path)
                 return True, ""
-            error_text = stderr.decode('utf-8', errors='ignore')
-            LOGGER.error("Compilation failed for %s: %s", src_path, error_text[-1000:])
-            return False, error_text
+            LOGGER.error("Compilation failed for %s: %s", src_path, stderr[-1000:])
+            return False, stderr
         except Exception as e:
             LOGGER.exception("Compilation exception for %s", src_path)
             return False, str(e)
@@ -195,54 +169,47 @@ class TestService:
                     LOGGER.info("Running generator for %s: %s", prob_path, cli_display)
 
                     try:
-                        proc_gen = await asyncio.create_subprocess_exec(
-                            *exec_cmd,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                            cwd=str(prob_path)
+                        return_code, stdout_text, stderr_text = await run_command(
+                            exec_cmd,
+                            cwd=prob_path,
+                            timeout=GENERATOR_TIMEOUT,
+                            raw_output=True,
                         )
-                        stdout_gen, stderr_gen = await asyncio.wait_for(proc_gen.communicate(), timeout=GENERATOR_TIMEOUT)
                         
-                        if proc_gen.returncode != 0:
-                            err_text = stderr_gen.decode('utf-8', errors='ignore').strip()
+                        if return_code != 0:
+                            err_text = stderr_text.decode("utf-8", errors="ignore").strip()
                             LOGGER.error("Generator failed for %s with seed=%s: %s", prob_path, seed, err_text[-1000:])
                             if attempts == MAX_VALIDATOR_RETRIES:
                                 results.append({
                                     "seed": seed,
                                     "cmd": cli_display,
-                                    "error": f"Generator Exit Code {proc_gen.returncode}\n{err_text}"
+                                    "error": f"Generator Exit Code {return_code}\n{err_text}"
                                 })
                             continue
 
-                        input_bytes = stdout_gen
-                        input_display = input_bytes.decode('utf-8', errors='ignore')
+                        input_bytes = stdout_text
+                        input_display = input_bytes.decode("utf-8", errors="ignore")
 
                         if val_exe_path:
-                            proc_val = await asyncio.create_subprocess_exec(
-                                str(val_exe_path),
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                                cwd=str(prob_path)
-                            )
                             try:
-                                _, stderr_val = await asyncio.wait_for(
-                                    proc_val.communicate(input=input_bytes),
-                                    timeout=VALIDATOR_TIMEOUT
+                                val_code, _, val_stderr = await run_command(
+                                    [str(val_exe_path)],
+                                    cwd=prob_path,
+                                    input_data=input_bytes,
+                                    timeout=VALIDATOR_TIMEOUT,
                                 )
-                                if proc_val.returncode != 0:
-                                    val_err = stderr_val.decode('utf-8', errors='ignore').strip()
+                                if val_code != 0:
+                                    val_err = val_stderr.strip()
                                     LOGGER.warning("Validator rejected case for %s (seed=%s): %s", prob_path, seed, val_err[-1000:])
-                                    await log_callback(f"Validator rejected test (code {proc_val.returncode}). Retrying...")
+                                    await log_callback(f"Validator rejected test (code {val_code}). Retrying...")
                                     if attempts == MAX_VALIDATOR_RETRIES:
                                         results.append({
                                             "seed": seed,
                                             "cmd": cli_display,
-                                            "error": f"Validator Failed (Exit Code {proc_val.returncode})\n{val_err}"
+                                            "error": f"Validator Failed (Exit Code {val_code})\n{val_err}"
                                         })
                                     continue
                             except asyncio.TimeoutError:
-                                proc_val.kill()
                                 LOGGER.warning("Validator timed out for %s (seed=%s)", prob_path, seed)
                                 await log_callback("Validator Timed Out. Retrying...")
                                 if attempts == MAX_VALIDATOR_RETRIES:
@@ -255,24 +222,18 @@ class TestService:
 
                         output_display = ""
                         if sol_exe_path:
-                            proc_sol = await asyncio.create_subprocess_exec(
-                                str(sol_exe_path),
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.PIPE,
-                                cwd=str(prob_path)
-                            )
                             try:
-                                stdout_sol, _ = await asyncio.wait_for(
-                                    proc_sol.communicate(input=input_bytes),
-                                    timeout=SOLUTION_TIMEOUT
+                                sol_code, sol_stdout, _ = await run_command(
+                                    [str(sol_exe_path)],
+                                    cwd=prob_path,
+                                    input_data=input_bytes,
+                                    timeout=SOLUTION_TIMEOUT,
                                 )
-                                if proc_sol.returncode == 0:
-                                    output_display = stdout_sol.decode('utf-8', errors='ignore').rstrip()
+                                if sol_code == 0:
+                                    output_display = sol_stdout.rstrip()
                                 else:
-                                    output_display = f"Solution Exit Code: {proc_sol.returncode}"
+                                    output_display = f"Solution Exit Code: {sol_code}"
                             except asyncio.TimeoutError:
-                                proc_sol.kill()
                                 output_display = f"Solution Timed Out (> {SOLUTION_TIMEOUT}s)"
                         else:
                             output_display = "No valid solution file or executable available."

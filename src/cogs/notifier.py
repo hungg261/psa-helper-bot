@@ -1,5 +1,8 @@
 import discord
+import logging
 from discord.ext import commands
+
+logger = logging.getLogger("psa_helper_bot")
 
 class Notifier(commands.Cog):
     def __init__(self, bot):
@@ -8,6 +11,7 @@ class Notifier(commands.Cog):
     @commands.command(name="announce", help="Send a system announcement embed")
     @commands.is_owner()
     async def send_notice(self, ctx: commands.Context, *, content: str):
+        logger.info("Announcement command invoked by %s: %s", ctx.author, content)
         try:
             await ctx.message.delete()
         except discord.Forbidden:

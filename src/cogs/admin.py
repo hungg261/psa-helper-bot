@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Dict, Any
 from discord.ext import commands
+from services.command_runner import run_command
 
 logger = logging.getLogger(__name__)
 
@@ -17,19 +18,13 @@ class AdminCog(commands.Cog):
 
     async def _run_git_cmd(self, cwd: str, *args: str):
         if not cwd or not os.path.exists(cwd):
+            logger.error("Cannot run git %s: invalid cwd=%s", " ".join(args), cwd)
             return -1, f"Path invalid or does not exist: {cwd}"
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                *args,
-                cwd=cwd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-            output = stdout.decode('utf-8', errors='ignore').strip() or stderr.decode('utf-8', errors='ignore').strip()
-            return proc.returncode, output
+            code, stdout, stderr = await run_command(["git", *args], cwd=Path(cwd))
+            return code, stdout.strip() or stderr.strip()
         except Exception as e:
+            logger.exception("Git command failed in %s", cwd)
             return -1, str(e)
 
     def _find_generator_problems(self, base_path: str) -> List[Dict[str, Any]]:
@@ -56,21 +51,18 @@ class AdminCog(commands.Cog):
         return valid_problems
 
     async def _compile_file(self, src_path: Path, target_exe: Path) -> bool:
-        cmd = f"g++ -O2 \"{str(src_path)}\" -o \"{str(target_exe)}\""
+        command = ["g++", "-O2", str(src_path), "-o", str(target_exe)]
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            _, _ = await proc.communicate()
-            return proc.returncode == 0
+            code, _, _ = await run_command(command, cwd=src_path.parent)
+            return code == 0
         except Exception:
+            logger.exception("C++ compilation command failed for %s", src_path)
             return False
 
     @commands.group(name="admin", hidden=True, invoke_without_command=True)
     @commands.is_owner()
     async def admin_group(self, ctx: commands.Context):
+        logger.info("Admin group invoked by %s", ctx.author)
         if ctx.invoked_subcommand is None:
             await ctx.send(":warning: Invalid admin subcommand.")
 
@@ -84,6 +76,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="update", hidden=True)
     @commands.is_owner()
     async def update(self, ctx: commands.Context):
+        logger.info("Admin update invoked by %s", ctx.author)
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "pull")
         msg = out[:1900] if out else "No output"
@@ -92,6 +85,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="clean", hidden=True)
     @commands.is_owner()
     async def clean(self, ctx: commands.Context):
+        logger.info("Admin clean invoked by %s", ctx.author)
         archive_path = os.getenv("ARCHIVE_PATH")
         code, out = await self._run_git_cmd(archive_path, "clean", "-dfX")
         msg = out[:1900] if out else "No output / already clean"
@@ -100,6 +94,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="compile", hidden=True)
     @commands.is_owner()
     async def compile_all(self, ctx: commands.Context):
+        logger.info("Admin compile invoked by %s", ctx.author)
         archive_path = os.getenv("ARCHIVE_PATH")
         if not archive_path or not os.path.exists(archive_path):
             await ctx.send(":x: `ARCHIVE_PATH` environment variable is not configured or path invalid.")
@@ -189,6 +184,7 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="restart", hidden=True)
     @commands.is_owner()
     async def restart(self, ctx: commands.Context):
+        logger.info("Admin restart invoked by %s", ctx.author)
         await ctx.send("Pulling updates, then restarting...")
         archive_path = os.getenv("ARCHIVE_PATH")
         if archive_path:
@@ -206,11 +202,13 @@ class AdminCog(commands.Cog):
     @admin_group.command(name="hardwarerestart", aliases=["hwrestart"], hidden=True)
     @commands.is_owner()
     async def hardware_restart(self, ctx: commands.Context):
+        logger.info("Admin hardware restart invoked by %s", ctx.author)
         await ctx.send("Initiating system reboot on host machine...")
         logger.info("Hardware reboot initiated by owner.")
         await self.bot.close()
         try:
             subprocess.run(["shutdown", "/r", "/f", "/t", "0"], check=True)
+            logger.info("Hardware reboot command completed")
         except Exception as e:
             logger.error(f"Failed to restart hardware: {e}")
 

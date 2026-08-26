@@ -3,34 +3,14 @@ import asyncio
 import logging
 import tempfile
 from pathlib import Path
-from logging.handlers import RotatingFileHandler
 from typing import List, Tuple, Optional
+
+from services.command_runner import run_command
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
 
 
-def _get_logger() -> logging.Logger:
-    data_dir = Path.cwd() / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    log_dir = data_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("psa_helper_bot")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    log_path = log_dir / "bot.log"
-    if not any(isinstance(handler, RotatingFileHandler) and getattr(handler, "baseFilename", None) == str(log_path) for handler in logger.handlers):
-        handler = RotatingFileHandler(log_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-        handler.setLevel(logging.INFO)
-        logger.addHandler(handler)
-
-    return logger
-
-
-LOGGER = _get_logger()
+LOGGER = logging.getLogger("psa_helper_bot")
 
 
 class PDFService:
@@ -39,23 +19,13 @@ class PDFService:
         LOGGER.info("PDF generation started for %s path(s)", len(selected_paths))
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            formatted_args = ' '.join([f'"{str(p)}"' for p in selected_paths])
-            cmd = f'son pdf {formatted_args}'
-            LOGGER.info("Executing PDF command: %s", cmd)
+            command = ["son", "pdf", *[str(path) for path in selected_paths]]
+            LOGGER.info("Executing PDF command for %s path(s)", len(selected_paths))
 
             try:
-                process = await asyncio.create_subprocess_shell(
-                    cmd,
-                    cwd=temp_dir,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-
-                stdout, stderr = await process.communicate()
-                output_log = stdout.decode('utf-8', errors='ignore') + "\n" + stderr.decode('utf-8', errors='ignore')
-                LOGGER.info("PDF command exit code: %s", process.returncode)
-                if output_log.strip():
-                    LOGGER.info("PDF command output: %s", output_log.strip()[-2000:])
+                return_code, stdout_text, stderr_text = await run_command(command, cwd=Path(temp_dir))
+                output_log = stdout_text + "\n" + stderr_text
+                LOGGER.info("PDF command completed with exit code: %s", return_code)
 
                 if len(selected_paths) == 1:
                     expected_pdf_name = f"{selected_paths[0].name}.pdf"
@@ -64,7 +34,7 @@ class PDFService:
 
                 expected_pdf_path = Path(temp_dir) / expected_pdf_name
 
-                if expected_pdf_path.exists():
+                if return_code == 0 and expected_pdf_path.exists():
                     file_size = expected_pdf_path.stat().st_size
                     if file_size > MAX_FILE_SIZE:
                         LOGGER.error("Generated PDF exceeds size limit: %.2f MB", file_size / (1024 * 1024))
@@ -81,5 +51,5 @@ class PDFService:
                 return False, None, f"Compilation failed: Missing expected file '{expected_pdf_name}'.\nLog:\n{error_summary}"
 
             except Exception as e:
-                LOGGER.exception("System error executing compilation command: %s", cmd)
+                LOGGER.exception("System error executing compilation command: %s", command)
                 return False, None, f"System error executing compilation command: {str(e)}"
