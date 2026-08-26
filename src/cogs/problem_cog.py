@@ -415,12 +415,12 @@ class ProblemDashboardView(discord.ui.View):
             title="📖 Problem Control Center - Quick Guide",
             description=(
                 "**Command Usage:**\n"
-                "• `.p` or `/p` : Open this Dashboard Control Center.\n"
-                "• `.p test [count] [query]` : Jump directly to Test Generator.\n"
-                "• `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
+                "* `.p` or `/p` : Open this Dashboard Control Center.\n"
+                "* `.p test [count] [query]` : Jump directly to Test Generator.\n"
+                "* `.p pdf [query]` : Jump directly to PDF Compiler.\n\n"
                 "**Features:**\n"
-                "• Auto-Retry Generator up to 3 times on Validator failure.\n"
-                "• Preserves raw bytes/EOLN for strict Testlib Validators."
+                "* Auto-Retry Generator up to 3 times on Validator failure.\n"
+                "* Preserves raw bytes/EOLN for strict Testlib Validators."
             ),
             color=discord.Color.gold()
         )
