@@ -387,16 +387,19 @@ class PDFGeneratorView(discord.ui.View):
 
         try:
             selected_objs = [Path(p) for p in self.selected_paths]
-            success, pdf_file_path, msg = await PDFService.generate_pdf(selected_objs)
+            logger = ThrottledLogger(status_msg, interval=1.5)
+            success, pdf_file_path, msg = await PDFService.generate_pdf(selected_objs, logger.log)
 
             if success and pdf_file_path:
                 d_file = discord.File(fp=pdf_file_path, filename=Path(pdf_file_path).name)
+                await logger.log("Finished! Uploading PDF to Discord...", force=True)
                 await status_msg.edit(content=f":white_check_mark: {msg}", attachments=[d_file])
                 try:
                     os.remove(pdf_file_path)
                 except Exception:
                     pass
             else:
+                await logger.log("Finished with errors.", force=True)
                 await status_msg.edit(content=f":x: {msg}")
         finally:
             self.release_user()
