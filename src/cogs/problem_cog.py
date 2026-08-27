@@ -64,6 +64,28 @@ class PaginatedTestView(discord.ui.View):
                 archive.writestr(f"test_{index:02d}.out", result.get("output", ""))
         return str(zip_path)
 
+    @staticmethod
+    def create_multi_zip(problem_results: List[tuple[str, List[Dict[str, Any]]]]) -> Optional[str]:
+        valid_groups = [
+            (problem_name, results)
+            for problem_name, results in problem_results
+            if any(not result.get("error") for result in results)
+        ]
+        if not valid_groups:
+            return None
+
+        temp_file = tempfile.NamedTemporaryFile(prefix="psa_tests_", suffix=".zip", delete=False)
+        zip_path = Path(temp_file.name)
+        temp_file.close()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for problem_name, results in valid_groups:
+                folder_name = Path(problem_name).name
+                valid_results = [result for result in results if not result.get("error")]
+                for index, result in enumerate(valid_results, start=1):
+                    archive.writestr(f"{folder_name}/test_{index:02d}.in", result.get("input", ""))
+                    archive.writestr(f"{folder_name}/test_{index:02d}.out", result.get("output", ""))
+        return str(zip_path)
+
     def update_buttons(self):
         self.prev_button.disabled = self.current_page == 0
         self.next_button.disabled = self.current_page == self.total_pages - 1
@@ -119,12 +141,13 @@ class PaginatedTestView(discord.ui.View):
 class TestCountSelect(discord.ui.Select):
     COUNTS = (1, 3, 5, 10, 15, 20, 30, 40)
 
-    def __init__(self, default_count: int = 1, row: int = 2):
-        if default_count not in self.COUNTS:
+    def __init__(self, default_count: int = 1, row: int = 2, counts: Optional[tuple[int, ...]] = None):
+        available_counts = counts or self.COUNTS
+        if default_count not in available_counts:
             default_count = 1
         options = [
             discord.SelectOption(label=f"{count} test case{'s' if count != 1 else ''}", value=str(count), default=count == default_count)
-            for count in self.COUNTS
+            for count in available_counts
         ]
         super().__init__(placeholder="Select test count...", min_values=1, max_values=1, options=options, row=row)
 
@@ -169,6 +192,7 @@ class ProblemPickerView(PaginatedSelectView):
         self.cog = cog
         self.action_filter = action_filter
         self.test_setup_open = False
+        self.multi_test_setup = False
         self.message: Optional[discord.Message] = None
         self._released = False
         super().__init__(items, user_id, placeholder="Select up to 10 problems...", timeout=300, max_values=10, on_select_callback=self._handle_problem_select)
@@ -187,15 +211,15 @@ class ProblemPickerView(PaginatedSelectView):
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         test_problem = selected[0] if len(selected) == 1 else None
         self.generate_test_button.disabled = (
-            not test_problem
-            or not test_problem.get("test_path")
+            not selected
+            or any(not item.get("test_path") for item in selected)
             or self.action_filter == "pdf"
             or (self.test_setup_open and self.test_count > 10)
         )
         self.generate_pdf_button.disabled = not selected or any(not problem.get("pdf_path") for problem in selected) or self.action_filter == "test"
         if self.test_setup_open:
             self.generate_test_button.disabled = self.generate_test_button.disabled or not test_problem
-            self.zip_button.disabled = self.zip_button.disabled or not test_problem or not test_problem.get("test_path")
+            self.zip_button.disabled = self.zip_button.disabled or not selected or any(not item.get("test_path") for item in selected)
         self._update_random_button()
 
     async def _handle_problem_select(self, values: List[str], interaction: discord.Interaction):
@@ -229,8 +253,9 @@ class ProblemPickerView(PaginatedSelectView):
                 pass
 
     async def _generate_tests(self, interaction: discord.Interaction, export_zip: bool):
-        problem = self.problems.get(self.selected_problem_paths[0]) if len(self.selected_problem_paths) == 1 else None
-        if not problem or not problem.get("test_path"):
+        selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
+        problem = selected[0] if len(selected) == 1 else None
+        if not selected or any(not item.get("test_path") for item in selected):
             self.cog.logger.warning(
                 "Test generation rejected: user=%s selected_count=%s",
                 interaction.user,
@@ -238,20 +263,20 @@ class ProblemPickerView(PaginatedSelectView):
             )
             await interaction.response.send_message("Please select a problem that supports test generation.", ephemeral=True)
             return
-        if not export_zip and self.test_count > 10:
+        if not export_zip and (self.test_count > 10 or len(selected) > 1):
             self.cog.logger.warning(
                 "On-screen test generation rejected: user=%s problem=%s count=%s",
                 interaction.user,
-                problem["name"],
+                problem["name"] if problem else "multiple problems",
                 self.test_count,
             )
             await interaction.response.send_message("More than 10 test cases can only be exported as ZIP.", ephemeral=True)
             return
         try:
             self.cog.logger.info(
-                "Test generation started: user=%s problem=%s count=%s export_zip=%s",
+                "Test generation started: user=%s problems=%s count=%s export_zip=%s",
                 interaction.user,
-                problem["name"],
+                [item["name"] for item in selected],
                 self.test_count,
                 export_zip,
             )
@@ -260,7 +285,28 @@ class ProblemPickerView(PaginatedSelectView):
             await interaction.response.edit_message(view=self)
             status_msg = await interaction.followup.send("```\nRequest queued. Waiting for execution slot...\n```", wait=True)
             logger = ThrottledLogger(status_msg)
-            results = await TestService.generate_tests(problem["test_path"], self.test_count, logger.log)
+            problem_results = []
+            for index, selected_problem in enumerate(selected, start=1):
+                await logger.log(f"Generating tests for problem {index}/{len(selected)}: {selected_problem['name']}...")
+                results = await TestService.generate_tests(selected_problem["test_path"], self.test_count, logger.log)
+                problem_results.append((selected_problem["name"], results))
+            results = problem_results[0][1] if problem else []
+            if len(selected) > 1:
+                zip_path = PaginatedTestView.create_multi_zip(problem_results)
+                if not zip_path:
+                    self.cog.logger.error("Multi-problem ZIP has no successful results: problems=%s", [item["name"] for item in selected])
+                    await logger.log("No successful test cases are available to export.", force=True)
+                    return
+                try:
+                    await logger.log("Finished! Uploading ZIP to Discord...", force=True)
+                    await status_msg.edit(content=f"Test files for {len(selected)} problems.", attachments=[discord.File(zip_path, filename=Path(zip_path).name)])
+                finally:
+                    try:
+                        os.remove(zip_path)
+                    except OSError:
+                        pass
+                self.cog.logger.info("Multi-problem test generation completed: problems=%s count=%s", len(selected), self.test_count)
+                return
             if not results:
                 self.cog.logger.error("Test generation returned no results: problem=%s", problem["name"])
                 await logger.log("Failed to generate test cases.", force=True)
@@ -286,25 +332,40 @@ class ProblemPickerView(PaginatedSelectView):
             result_message = await status_msg.edit(content=None, embed=result_view.get_embed(), view=result_view)
             result_view.message = result_message
         except Exception:
-            self.cog.logger.exception("Test generation failed: problem=%s user=%s", problem["name"], interaction.user)
+            self.cog.logger.exception(
+                "Test generation failed: problems=%s user=%s",
+                [item["name"] for item in selected],
+                interaction.user,
+            )
             raise
         finally:
             self.release_user()
 
     async def _open_test_setup(self, interaction: discord.Interaction):
-        problem = self.problems.get(self.selected_problem_paths[0]) if len(self.selected_problem_paths) == 1 else None
-        if not problem or not problem.get("test_path"):
+        selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
+        problem = selected[0] if len(selected) == 1 else None
+        if not selected or any(not item.get("test_path") for item in selected):
             self.cog.logger.warning("Test setup rejected: user=%s", interaction.user)
             await interaction.response.send_message("Please select a problem that supports test generation.", ephemeral=True)
             return
 
         self.test_setup_open = True
-        self.cog.logger.info("Test setup opened: user=%s problem=%s", interaction.user, problem["name"])
+        self.multi_test_setup = len(selected) > 1
+        self.cog.logger.info(
+            "Test setup opened: user=%s problems=%s multi=%s",
+            interaction.user,
+            [item["name"] for item in selected],
+            self.multi_test_setup,
+        )
         self.remove_item(self.generate_pdf_button)
         self.remove_item(self.random_button)
         self.remove_item(self.generate_test_button)
         self.remove_item(self.cancel_button)
-        self.add_item(TestCountSelect(default_count=self.test_count, row=2))
+        self.add_item(TestCountSelect(
+            default_count=self.test_count,
+            row=2,
+            counts=(1, 3, 5, 10) if self.multi_test_setup else None,
+        ))
         self.generate_test_button.row = 3
         self.zip_button.row = 3
         self.cancel_button.row = 3
@@ -313,11 +374,23 @@ class ProblemPickerView(PaginatedSelectView):
         self.add_item(self.cancel_button)
         self._update_action_buttons()
         embed = discord.Embed(
-            title=f"Generate Tests - {problem['name']}",
-            description="Select the number of test cases, then choose **Generate Test** or **ZIP**.",
+            title=f"Generate Tests - {problem['name'] if problem else f'{len(selected)} problems'}",
+            description=(
+                "Select the number of test cases per problem, then choose **Generate Test** or **ZIP**."
+                if self.multi_test_setup
+                else "Select the number of test cases, then choose **Generate Test** or **ZIP**."
+            ),
             color=discord.Color.green(),
         )
-        await interaction.response.edit_message(embed=embed, view=self)
+        if self.multi_test_setup and not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Multiple problems selected. The same number of tests will be generated per problem and exported as a single ZIP. No direct preview.",
+                ephemeral=True,
+            )
+        if interaction.response.is_done():
+            await interaction.message.edit(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=3)
     async def generate_test_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -383,6 +456,8 @@ class ProblemPickerView(PaginatedSelectView):
             selected_path,
             len(self.selected_problem_paths),
         )
+        self.selected_values = list(self.selected_problem_paths)
+        self.selected_value = selected_path
         self._build_components()
         self._update_action_buttons()
         await interaction.response.edit_message(view=self)
