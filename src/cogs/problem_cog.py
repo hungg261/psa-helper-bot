@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import os
 import random
+import shlex
 import tempfile
 import time
 import zipfile
@@ -486,26 +488,80 @@ class ProblemCog(commands.Cog):
     def check_user_active(self, user_id: int) -> bool:
         return user_id in self.active_users
 
-    def _merge_problems(self, archive_path: str, query: Optional[str]) -> List[Dict[str, Any]]:
+    def _merge_problems(self, archive_path: str, query: Optional[str], tags: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         merged: Dict[str, Dict[str, Any]] = {}
         for problem in ProblemService.find_generator_problems(archive_path):
             path = str(problem["path"])
-            merged[path] = {"path": problem["path"], "name": problem["name"], "test_path": path, "pdf_path": None}
+            merged[path] = {
+                "path": problem["path"],
+                "name": problem["name"],
+                "tags": problem.get("tags", []),
+                "test_path": path,
+                "pdf_path": None,
+            }
         for path_obj in ProblemService.find_statement_directories(archive_path):
             path = str(path_obj)
-            entry = merged.setdefault(path, {"path": path_obj, "name": path_obj.name, "test_path": None, "pdf_path": None})
+            entry = merged.setdefault(
+                path,
+                {
+                    "path": path_obj,
+                    "name": path_obj.name,
+                    "tags": self._read_problem_tags(path_obj),
+                    "test_path": None,
+                    "pdf_path": None,
+                },
+            )
             entry["pdf_path"] = path
         query_lower = query.lower() if query else None
+        required_tags = {tag.casefold() for tag in tags or []}
         values = list(merged.values())
         if query_lower:
             values = [item for item in values if query_lower in item["name"].lower() or query_lower in str(item["path"]).lower()]
+        if required_tags:
+            values = [
+                item for item in values
+                if required_tags.issubset({str(tag).strip().casefold() for tag in item.get("tags", [])})
+            ]
         values = sorted(values, key=lambda item: str(item["path"]))
-        self.logger.info("Problem archive scanned: total=%s query=%r matched=%s", len(merged), query, len(values))
+        self.logger.info(
+            "Problem archive scanned: total=%s query=%r tags=%s matched=%s",
+            len(merged),
+            query,
+            tags or [],
+            len(values),
+        )
         return values
 
-    async def _send_picker(self, source, initial_count: int, query: Optional[str], action_filter: Optional[str] = None):
+    @staticmethod
+    def _read_problem_tags(path: Path) -> List[str]:
+        json_path = path / "problem.json"
+        try:
+            with json_path.open("r", encoding="utf-8") as file:
+                data = json.load(file)
+            tags = data.get("tags", []) if isinstance(data, dict) else []
+            if not isinstance(tags, list):
+                tags = [tags]
+            return [str(tag).strip() for tag in tags if str(tag).strip()]
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    async def _send_picker(
+        self,
+        source,
+        initial_count: int,
+        query: Optional[str],
+        action_filter: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ):
         user_id = source.user.id if isinstance(source, discord.Interaction) else source.author.id
-        self.logger.info("Problem picker requested: user=%s count=%s query=%r filter=%s", user_id, initial_count, query, action_filter)
+        self.logger.info(
+            "Problem picker requested: user=%s count=%s query=%r tags=%s filter=%s",
+            user_id,
+            initial_count,
+            query,
+            tags or [],
+            action_filter,
+        )
         if isinstance(source, discord.Interaction):
             if not source.response.is_done():
                 await source.response.defer()
@@ -521,7 +577,7 @@ class ProblemCog(commands.Cog):
             self.logger.error("Problem picker failed: ARCHIVE_PATH is not configured")
             await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
             return
-        problems = self._merge_problems(archive_path, query)
+        problems = self._merge_problems(archive_path, query, tags)
         if action_filter == "test":
             problems = [problem for problem in problems if problem.get("test_path")]
         elif action_filter == "pdf":
@@ -539,21 +595,23 @@ class ProblemCog(commands.Cog):
         self.logger.info("Problem picker opened: user=%s problems=%s filter=%s", user_id, len(problems), action_filter)
 
     @commands.group(name="p", aliases=["prob"], invoke_without_command=True)
-    async def problem_group(self, ctx: commands.Context):
+    async def problem_group(self, ctx: commands.Context, *, args: Optional[str] = None):
         self.logger.info("Problem group invoked by %s", ctx.author)
         if ctx.invoked_subcommand is None:
-            await self._send_picker(ctx, 1, None)
+            count, query, tags = self._parse_picker_args(args)
+            await self._send_picker(ctx, count, query, None, tags)
 
     @problem_group.command(name="test", aliases=["gentest"])
     async def test_subcommand(self, ctx: commands.Context, *, args: Optional[str] = None):
-        count, query = self._parse_test_args(args)
-        self.logger.info("Test command invoked by %s: count=%s query=%r", ctx.author, count, query)
-        await self._send_picker(ctx, count, query, "test")
+        count, query, tags = self._parse_picker_args(args)
+        self.logger.info("Test command invoked by %s: count=%s query=%r tags=%s", ctx.author, count, query, tags)
+        await self._send_picker(ctx, count, query, "test", tags)
 
     @problem_group.command(name="pdf", aliases=["genpdf"])
     async def pdf_subcommand(self, ctx: commands.Context, *, query: Optional[str] = None):
-        self.logger.info("PDF command invoked by %s: query=%r", ctx.author, query)
-        await self._send_picker(ctx, 1, query, "pdf")
+        _, parsed_query, tags = self._parse_picker_args(query)
+        self.logger.info("PDF command invoked by %s: query=%r tags=%s", ctx.author, parsed_query, tags)
+        await self._send_picker(ctx, 1, parsed_query, "pdf", tags)
 
     @commands.command(name="gentest")
     async def gentest_legacy(self, ctx: commands.Context, *, args: Optional[str] = None):
@@ -571,23 +629,61 @@ class ProblemCog(commands.Cog):
         await self._send_picker(interaction, 1, None)
 
     @p_slash.command(name="test", description="Select a problem and generate test cases")
-    async def test_slash(self, interaction: discord.Interaction, count: Optional[int] = 1, query: Optional[str] = None):
-        self.logger.info("Slash test invoked by %s: count=%s query=%r", interaction.user, count, query)
-        await self._send_picker(interaction, count or 1, query, "test")
+    async def test_slash(
+        self,
+        interaction: discord.Interaction,
+        count: Optional[int] = 1,
+        name: Optional[str] = None,
+        tags: Optional[str] = None,
+    ):
+        parsed_tags = self._parse_tags(tags)
+        self.logger.info("Slash test invoked by %s: count=%s name=%r tags=%s", interaction.user, count, name, parsed_tags)
+        await self._send_picker(interaction, count or 1, name, "test", parsed_tags)
 
     @p_slash.command(name="pdf", description="Select a problem and generate its statement PDF")
-    async def pdf_slash(self, interaction: discord.Interaction, query: Optional[str] = None):
-        self.logger.info("Slash PDF invoked by %s: query=%r", interaction.user, query)
-        await self._send_picker(interaction, 1, query, "pdf")
+    async def pdf_slash(self, interaction: discord.Interaction, name: Optional[str] = None, tags: Optional[str] = None):
+        parsed_tags = self._parse_tags(tags)
+        self.logger.info("Slash PDF invoked by %s: name=%r tags=%s", interaction.user, name, parsed_tags)
+        await self._send_picker(interaction, 1, name, "pdf", parsed_tags)
 
     @staticmethod
-    def _parse_test_args(args: Optional[str]) -> tuple[int, Optional[str]]:
+    def _parse_tags(raw_tags: Optional[str]) -> List[str]:
+        if not raw_tags:
+            return []
+        return [tag.strip() for tag in raw_tags.replace("|", ",").split(",") if tag.strip()]
+
+    @classmethod
+    def _parse_picker_args(cls, args: Optional[str]) -> tuple[int, Optional[str], List[str]]:
         if not args:
-            return 1, None
-        parts = args.split(maxsplit=1)
-        if parts[0].isdigit():
-            return int(parts[0]), parts[1] if len(parts) > 1 else None
-        return 1, args
+            return 1, None, []
+        try:
+            tokens = shlex.split(args)
+        except ValueError:
+            return 1, args, []
+
+        count = 1
+        named_query: Optional[str] = None
+        query_parts = []
+        tags = []
+        for token in tokens:
+            lower_token = token.lower()
+            if lower_token.startswith(("count:", "c:")):
+                raw_count = token.split(":", 1)[1]
+                if raw_count.isdigit():
+                    count = int(raw_count)
+                continue
+            if lower_token.startswith(("name:", "n:")):
+                named_query = token.split(":", 1)[1]
+                continue
+            if lower_token.startswith(("tag:", "tags:")):
+                raw_tag = token.split(":", 1)[1]
+                tags.extend(cls._parse_tags(raw_tag))
+            elif not query_parts and count == 1 and token.isdigit():
+                count = int(token)
+            else:
+                query_parts.append(token)
+        query = named_query or " ".join(query_parts) or None
+        return count, query, tags
 
 
 async def setup(bot):

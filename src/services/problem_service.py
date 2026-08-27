@@ -28,9 +28,13 @@ class ProblemService:
                     with open(json_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                         if isinstance(data, dict) and data.get("generator_args"):
+                            tags = data.get("tags", [])
+                            if not isinstance(tags, list):
+                                tags = [tags]
                             valid_problems.append({
                                 "path": Path(root),
                                 "name": data.get("problem_name", Path(root).name),
+                                "tags": [str(tag).strip() for tag in tags if str(tag).strip()],
                                 "generator_args": data["generator_args"],
                                 "solution_file": data.get("solution_file"),
                                 "validator_file": data.get("validator_file")
