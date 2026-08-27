@@ -186,6 +186,7 @@ class ProblemNameModal(discord.ui.Modal, title="Search problem name"):
     def __init__(self, search_view: "ProblemSearchView"):
         super().__init__()
         self.search_view = search_view
+        self.name_input.default = search_view.name_query
 
     async def on_submit(self, interaction: discord.Interaction):
         self.search_view.name_query = str(self.name_input.value or "").strip()
@@ -194,13 +195,17 @@ class ProblemNameModal(discord.ui.Modal, title="Search problem name"):
             interaction.user,
             self.search_view.name_query,
         )
-        await interaction.response.edit_message(view=self.search_view)
+        await interaction.response.edit_message(
+            content=self.search_view.get_status_text(),
+            view=self.search_view,
+        )
 
 
 class ProblemTagSelect(discord.ui.Select):
-    def __init__(self, tags: List[str]):
+    def __init__(self, tags: List[str], selected_tags: Optional[List[str]] = None):
+        selected = {tag.casefold() for tag in selected_tags or []}
         options = [
-            discord.SelectOption(label=tag[:100], value=tag[:100])
+            discord.SelectOption(label=tag[:100], value=tag[:100], default=tag.casefold() in selected)
             for tag in tags[:25]
         ]
         super().__init__(
@@ -213,12 +218,17 @@ class ProblemTagSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         self.view.selected_tags = [tag for tag in self.values if tag != "__none__"]
+        for option in self.options:
+            option.default = option.value in self.view.selected_tags
         self.view.cog.logger.info(
             "Problem tags selected by user %s: tags=%s",
             interaction.user,
             self.view.selected_tags,
         )
-        await interaction.response.edit_message(view=self.view)
+        await interaction.response.edit_message(
+            content=self.view.get_status_text(),
+            view=self.view,
+        )
 
 
 class ProblemSearchView(discord.ui.View):
@@ -227,9 +237,14 @@ class ProblemSearchView(discord.ui.View):
         self.picker = picker
         self.cog = picker.cog
         self.user_id = picker.user_id
-        self.selected_tags: List[str] = []
-        self.name_query = ""
-        self.add_item(ProblemTagSelect(tags))
+        self.selected_tags: List[str] = list(picker.applied_tags)
+        self.name_query = picker.applied_name_query
+        self.add_item(ProblemTagSelect(tags, self.selected_tags))
+
+    def get_status_text(self) -> str:
+        name_text = self.name_query or "Any name"
+        tags_text = ", ".join(self.selected_tags) if self.selected_tags else "Any tags"
+        return f"Search filters ready\nName: **{name_text}**\nTags: **{tags_text}**"
 
     @discord.ui.button(label="Enter Name", style=discord.ButtonStyle.secondary, row=1)
     async def name_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -254,11 +269,13 @@ class ProblemSearchView(discord.ui.View):
         if not filtered:
             await interaction.response.send_message("No problems matched your search.", ephemeral=True)
             return
+        self.picker.applied_name_query = self.name_query
+        self.picker.applied_tags = list(self.selected_tags)
         self.picker.set_problems(filtered)
         self.picker._update_action_buttons()
         await interaction.response.edit_message(content="Search applied to the problem list.", view=None)
         if self.picker.message:
-            await self.picker.message.edit(view=self.picker)
+            await self.picker.message.edit(embed=self.picker.get_picker_embed(), view=self.picker)
         self.stop()
 
     async def on_timeout(self):
@@ -276,6 +293,8 @@ class ProblemPickerView(PaginatedSelectView):
         self.user_id = user_id
         self.cog = cog
         self.action_filter = action_filter
+        self.applied_name_query = ""
+        self.applied_tags: List[str] = []
         self.test_setup_open = False
         self.multi_test_setup = False
         self.message: Optional[discord.Message] = None
@@ -319,6 +338,17 @@ class ProblemPickerView(PaginatedSelectView):
         self.current_page = 0
         self.total_pages = max(1, (len(self.items) + self.page_size - 1) // self.page_size)
         self._build_components()
+
+    def get_picker_embed(self) -> discord.Embed:
+        filtered = bool(self.applied_name_query or self.applied_tags)
+        embed = discord.Embed(
+            title="Select a Problem",
+            description="Choose a problem first, then select **Generate Test** or **Generate PDF**.",
+            color=discord.Color.blurple(),
+        )
+        suffix = " (Filtered)" if filtered else ""
+        embed.set_footer(text=f"Found {len(self.problems)} problem(s){suffix}.")
+        return embed
 
     def filter_problems(self, name_query: str, tags: List[str]) -> List[Dict[str, Any]]:
         required_tags = {tag.casefold() for tag in tags}
@@ -745,8 +775,7 @@ class ProblemCog(commands.Cog):
             return
         self.active_users.add(user_id)
         view = ProblemPickerView(problems, initial_count, user_id, self, action_filter)
-        embed = discord.Embed(title="Select a Problem", description="Choose a problem first, then select **Generate Test** or **Generate PDF**.", color=discord.Color.blurple())
-        embed.set_footer(text=f"Found {len(problems)} problem(s). Test count can be adjusted below.")
+        embed = view.get_picker_embed()
         view.message = await send_func(embed=embed, view=view)
         self.logger.info("Problem picker opened: user=%s problems=%s filter=%s", user_id, len(problems), action_filter)
 
