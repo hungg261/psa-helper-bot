@@ -332,12 +332,19 @@ class ProblemPickerView(PaginatedSelectView):
     def set_problems(self, problems: List[Dict[str, Any]]):
         self.items = self._build_items(problems)
         self.problems = {str(problem["path"]): problem for problem in problems}
-        self.selected_problem_paths = []
-        self.selected_values = []
-        self.selected_value = None
+        if len(problems) == 1:
+            selected_path = str(problems[0]["path"])
+            self.selected_problem_paths = [selected_path]
+            self.selected_values = [selected_path]
+            self.selected_value = selected_path
+        else:
+            self.selected_problem_paths = []
+            self.selected_values = []
+            self.selected_value = None
         self.current_page = 0
         self.total_pages = max(1, (len(self.items) + self.page_size - 1) // self.page_size)
         self._build_components()
+        self._update_action_buttons()
 
     def get_picker_embed(self) -> discord.Embed:
         filtered = bool(self.applied_name_query or self.applied_tags)
