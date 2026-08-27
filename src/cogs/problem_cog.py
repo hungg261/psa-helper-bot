@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import tempfile
 import time
 import zipfile
@@ -174,6 +175,14 @@ class ProblemPickerView(PaginatedSelectView):
         self.remove_item(self.zip_button)
         self._update_action_buttons()
 
+    def _update_random_button(self):
+        available_count = len(self.problems) - len(self.selected_problem_paths)
+        self.random_button.disabled = (
+            self.test_setup_open
+            or len(self.selected_problem_paths) >= 10
+            or available_count <= 0
+        )
+
     def _update_action_buttons(self):
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         test_problem = selected[0] if len(selected) == 1 else None
@@ -187,6 +196,7 @@ class ProblemPickerView(PaginatedSelectView):
         if self.test_setup_open:
             self.generate_test_button.disabled = self.generate_test_button.disabled or not test_problem
             self.zip_button.disabled = self.zip_button.disabled or not test_problem or not test_problem.get("test_path")
+        self._update_random_button()
 
     async def _handle_problem_select(self, values: List[str], interaction: discord.Interaction):
         self.selected_problem_paths = values
@@ -291,6 +301,7 @@ class ProblemPickerView(PaginatedSelectView):
         self.test_setup_open = True
         self.cog.logger.info("Test setup opened: user=%s problem=%s", interaction.user, problem["name"])
         self.remove_item(self.generate_pdf_button)
+        self.remove_item(self.random_button)
         self.remove_item(self.generate_test_button)
         self.remove_item(self.cancel_button)
         self.add_item(TestCountSelect(default_count=self.test_count, row=2))
@@ -352,6 +363,29 @@ class ProblemPickerView(PaginatedSelectView):
             raise
         finally:
             self.release_user()
+
+    @discord.ui.button(label="Random", style=discord.ButtonStyle.secondary, row=3)
+    async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        available_paths = [
+            path for path in self.problems
+            if path not in self.selected_problem_paths
+        ]
+        if not available_paths or len(self.selected_problem_paths) >= 10:
+            self._update_random_button()
+            await interaction.response.edit_message(view=self)
+            return
+
+        selected_path = random.choice(available_paths)
+        self.selected_problem_paths.append(selected_path)
+        self.cog.logger.info(
+            "Random problem appended by user %s: path=%s selected_count=%s",
+            interaction.user,
+            selected_path,
+            len(self.selected_problem_paths),
+        )
+        self._build_components()
+        self._update_action_buttons()
+        await interaction.response.edit_message(view=self)
 
     @discord.ui.button(label="ZIP", style=discord.ButtonStyle.secondary, row=3)
     async def zip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
