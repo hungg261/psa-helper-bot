@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Dict, Any
 from discord.ext import commands
 from services.command_runner import run_command
+from services.variables_service import VariablesService
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,31 @@ class AdminCog(commands.Cog):
         code, out = await self._run_git_cmd(archive_path, "clean", "-dfX")
         msg = out[:1900] if out else "No output / already clean"
         await ctx.send(f"Git clean `ARCHIVE_PATH`:\n```\n{msg}\n```")
+
+    @admin_group.command(name="set", hidden=True)
+    @commands.is_owner()
+    async def set_variable(self, ctx: commands.Context, *, assignment: str = ""):
+        if "=" not in assignment:
+            await ctx.send("Usage: `.admin set name=value`")
+            return
+
+        name, value = assignment.split("=", 1)
+        name = name.strip()
+        if not name:
+            await ctx.send("Variable name cannot be empty.")
+            return
+        if name.lower() == "debug":
+            name = "debug"
+
+        try:
+            VariablesService.set(name, value.strip())
+        except OSError:
+            logger.exception("Failed to save variable %s", name)
+            await ctx.send(":x: Failed to save variable.")
+            return
+
+        if name.lower() != "debug" or value.strip().lower() not in {"1", "true", "on", "yes"}:
+            await ctx.send(f"Variable `{name}` saved.")
 
     @admin_group.command(name="compile", hidden=True)
     @commands.is_owner()

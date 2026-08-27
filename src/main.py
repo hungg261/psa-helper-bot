@@ -5,13 +5,33 @@ from discord.ext import commands
 
 import config
 from logging_config import configure_logging
+from services.variables_service import VariablesService
 
 logger = configure_logging()
 
 intents = discord.Intents.default()
 intents.message_content = True
 
-bot = commands.Bot(command_prefix=config.PREFIX, intents=intents)
+bot = commands.Bot(command_prefix={config.PREFIX, "."}, intents=intents)
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+
+    if VariablesService.is_debug_enabled():
+        content = message.content.strip()
+        prefixes = {config.PREFIX, "."}
+        can_disable_debug = any(
+            content.lower().startswith(f"{prefix}admin set ")
+            and content[len(prefix):].strip().lower() == "admin set debug=0"
+            for prefix in prefixes
+        )
+        if not (can_disable_debug and await bot.is_owner(message.author)):
+            return
+
+    await bot.process_commands(message)
 
 @bot.event
 async def on_ready():
