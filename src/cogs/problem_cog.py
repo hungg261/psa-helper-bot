@@ -138,7 +138,7 @@ class PaginatedTestView(discord.ui.View):
     @discord.ui.button(label="Seed", style=discord.ButtonStyle.primary)
     async def seed_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         data = self.test_results[self.current_page]
-        await interaction.response.send_message(f"**Seed:** `{data.get('seed', 'N/A')}`\n**Command:** `{data.get('cmd', 'N/A')}`", ephemeral=True)
+        await interaction.response.send_message(f"**Seed:** `{data.get('seed', 'N/A')}`\n**Command:** ```{data.get('cmd', 'N/A')}```", ephemeral=True)
 
 
 class TestCountSelect(discord.ui.Select):
@@ -244,7 +244,7 @@ class ProblemSearchView(discord.ui.View):
     def get_status_text(self) -> str:
         name_text = self.name_query or "Any name"
         tags_text = ", ".join(self.selected_tags) if self.selected_tags else "Any tags"
-        return f"Search filters ready\nName: **{name_text}**\nTags: **{tags_text}**"
+        return f"Search filters ready\nName: **`{name_text}`**\nTags: **`{tags_text}`**"
 
     @discord.ui.button(label="Enter Name", style=discord.ButtonStyle.secondary, row=1)
     async def name_button(self, interaction: discord.Interaction, button: discord.ui.Button):
