@@ -4,7 +4,6 @@ import os
 import tempfile
 import time
 import zipfile
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -131,6 +130,11 @@ class TestCountSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         selected_count = int(self.values[0])
         self.view.test_count = selected_count
+        self.view.cog.logger.info(
+            "Test count selected by user %s: count=%s",
+            interaction.user,
+            selected_count,
+        )
         for option in self.options:
             option.default = option.value == str(selected_count)
         self.view._update_action_buttons()
@@ -186,6 +190,12 @@ class ProblemPickerView(PaginatedSelectView):
 
     async def _handle_problem_select(self, values: List[str], interaction: discord.Interaction):
         self.selected_problem_paths = values
+        self.cog.logger.info(
+            "Problems selected by user %s: count=%s paths=%s",
+            interaction.user,
+            len(values),
+            values,
+        )
         self._update_action_buttons()
         try:
             await interaction.message.edit(view=self)
@@ -198,6 +208,7 @@ class ProblemPickerView(PaginatedSelectView):
             self.cog.active_users.discard(self.user_id)
 
     async def on_timeout(self):
+        self.cog.logger.info("Problem picker timed out for user %s", self.user_id)
         self.release_user()
         for item in self.children:
             item.disabled = True
@@ -210,12 +221,30 @@ class ProblemPickerView(PaginatedSelectView):
     async def _generate_tests(self, interaction: discord.Interaction, export_zip: bool):
         problem = self.problems.get(self.selected_problem_paths[0]) if len(self.selected_problem_paths) == 1 else None
         if not problem or not problem.get("test_path"):
+            self.cog.logger.warning(
+                "Test generation rejected: user=%s selected_count=%s",
+                interaction.user,
+                len(self.selected_problem_paths),
+            )
             await interaction.response.send_message("Please select a problem that supports test generation.", ephemeral=True)
             return
         if not export_zip and self.test_count > 10:
+            self.cog.logger.warning(
+                "On-screen test generation rejected: user=%s problem=%s count=%s",
+                interaction.user,
+                problem["name"],
+                self.test_count,
+            )
             await interaction.response.send_message("More than 10 test cases can only be exported as ZIP.", ephemeral=True)
             return
         try:
+            self.cog.logger.info(
+                "Test generation started: user=%s problem=%s count=%s export_zip=%s",
+                interaction.user,
+                problem["name"],
+                self.test_count,
+                export_zip,
+            )
             for item in self.children:
                 item.disabled = True
             await interaction.response.edit_message(view=self)
@@ -223,12 +252,14 @@ class ProblemPickerView(PaginatedSelectView):
             logger = ThrottledLogger(status_msg)
             results = await TestService.generate_tests(problem["test_path"], self.test_count, logger.log)
             if not results:
+                self.cog.logger.error("Test generation returned no results: problem=%s", problem["name"])
                 await logger.log("Failed to generate test cases.", force=True)
                 return
             result_view = PaginatedTestView(results, problem["name"])
             if export_zip:
                 zip_path = result_view.create_zip()
                 if not zip_path:
+                    self.cog.logger.error("ZIP export has no successful results: problem=%s", problem["name"])
                     await logger.log("No successful test cases are available to export.", force=True)
                     return
                 try:
@@ -239,20 +270,26 @@ class ProblemPickerView(PaginatedSelectView):
                     except OSError:
                         pass
                 return
+            self.cog.logger.info("Test generation completed: problem=%s count=%s", problem["name"], len(results))
             await logger.log("Finished! Rendering results...", force=True)
             await asyncio.sleep(0.3)
             result_message = await status_msg.edit(content=None, embed=result_view.get_embed(), view=result_view)
             result_view.message = result_message
+        except Exception:
+            self.cog.logger.exception("Test generation failed: problem=%s user=%s", problem["name"], interaction.user)
+            raise
         finally:
             self.release_user()
 
     async def _open_test_setup(self, interaction: discord.Interaction):
         problem = self.problems.get(self.selected_problem_paths[0]) if len(self.selected_problem_paths) == 1 else None
         if not problem or not problem.get("test_path"):
+            self.cog.logger.warning("Test setup rejected: user=%s", interaction.user)
             await interaction.response.send_message("Please select a problem that supports test generation.", ephemeral=True)
             return
 
         self.test_setup_open = True
+        self.cog.logger.info("Test setup opened: user=%s problem=%s", interaction.user, problem["name"])
         self.remove_item(self.generate_pdf_button)
         self.remove_item(self.generate_test_button)
         self.remove_item(self.cancel_button)
@@ -282,9 +319,16 @@ class ProblemPickerView(PaginatedSelectView):
     async def generate_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         if not selected or any(not problem.get("pdf_path") for problem in selected):
+            self.cog.logger.warning("PDF generation rejected: user=%s selected_count=%s", interaction.user, len(selected))
             await interaction.response.send_message("Please select one or more problems that support PDF generation.", ephemeral=True)
             return
         try:
+            self.cog.logger.info(
+                "PDF generation started: user=%s count=%s problems=%s",
+                interaction.user,
+                len(selected),
+                [problem["name"] for problem in selected],
+            )
             for item in self.children:
                 item.disabled = True
             await interaction.response.edit_message(view=self)
@@ -292,6 +336,7 @@ class ProblemPickerView(PaginatedSelectView):
             logger = ThrottledLogger(status_msg)
             success, pdf_path, message = await PDFService.generate_pdf([Path(problem["pdf_path"]) for problem in selected], logger.log)
             if success and pdf_path:
+                self.cog.logger.info("PDF generation completed: user=%s count=%s", interaction.user, len(selected))
                 try:
                     await status_msg.edit(content=f":white_check_mark: {message}", attachments=[discord.File(pdf_path, filename=Path(pdf_path).name)])
                 finally:
@@ -300,7 +345,11 @@ class ProblemPickerView(PaginatedSelectView):
                     except OSError:
                         pass
             else:
+                self.cog.logger.error("PDF generation failed: user=%s message=%s", interaction.user, message)
                 await status_msg.edit(content=f":x: {message}")
+        except Exception:
+            self.cog.logger.exception("PDF generation raised an exception: user=%s", interaction.user)
+            raise
         finally:
             self.release_user()
 
@@ -310,6 +359,7 @@ class ProblemPickerView(PaginatedSelectView):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=3)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.cog.logger.info("Problem operation canceled: user=%s", interaction.user)
         self.release_user()
         for item in self.children:
             item.disabled = True
@@ -321,23 +371,8 @@ class ProblemCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.active_users: Set[int] = set()
-        self.data_dir = Path.cwd() / "data"
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.log_dir = self.data_dir / "logs"
-        self.log_dir.mkdir(parents=True, exist_ok=True)
         self.logger = logging.getLogger("psa_helper_bot")
-        self.logger.setLevel(logging.INFO)
-        self.logger.propagate = False
-        formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-        if not self.logger.handlers:
-            handler = RotatingFileHandler(self.log_dir / "bot.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
-            handler.setFormatter(formatter)
-            self.logger.addHandler(handler)
-        discord_logger = logging.getLogger("discord")
-        discord_logger.setLevel(logging.INFO)
-        discord_logger.propagate = False
-        if not discord_logger.handlers:
-            discord_logger.addHandler(RotatingFileHandler(self.log_dir / "bot.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"))
+        self.logger.info("Problem cog initialized")
 
     def check_user_active(self, user_id: int) -> bool:
         return user_id in self.active_users
@@ -355,10 +390,13 @@ class ProblemCog(commands.Cog):
         values = list(merged.values())
         if query_lower:
             values = [item for item in values if query_lower in item["name"].lower() or query_lower in str(item["path"]).lower()]
-        return sorted(values, key=lambda item: str(item["path"]))
+        values = sorted(values, key=lambda item: str(item["path"]))
+        self.logger.info("Problem archive scanned: total=%s query=%r matched=%s", len(merged), query, len(values))
+        return values
 
     async def _send_picker(self, source, initial_count: int, query: Optional[str], action_filter: Optional[str] = None):
         user_id = source.user.id if isinstance(source, discord.Interaction) else source.author.id
+        self.logger.info("Problem picker requested: user=%s count=%s query=%r filter=%s", user_id, initial_count, query, action_filter)
         if isinstance(source, discord.Interaction):
             if not source.response.is_done():
                 await source.response.defer()
@@ -366,10 +404,12 @@ class ProblemCog(commands.Cog):
         else:
             send_func = source.send
         if self.check_user_active(user_id):
+            self.logger.warning("Problem picker rejected for active user: user=%s", user_id)
             await send_func(":x: You already have an active process running. Please finish or cancel it first.")
             return
         archive_path = ProblemService.get_archive_path()
         if not archive_path:
+            self.logger.error("Problem picker failed: ARCHIVE_PATH is not configured")
             await send_func(":x: Error: ARCHIVE_PATH environment variable is not configured.")
             return
         problems = self._merge_problems(archive_path, query)
@@ -378,6 +418,7 @@ class ProblemCog(commands.Cog):
         elif action_filter == "pdf":
             problems = [problem for problem in problems if problem.get("pdf_path")]
         if not problems:
+            self.logger.warning("Problem picker found no usable problems: user=%s filter=%s", user_id, action_filter)
             suffix = f" matching query: {query!r}" if query else ""
             await send_func(f":warning: No problems found{suffix}.")
             return
@@ -386,19 +427,23 @@ class ProblemCog(commands.Cog):
         embed = discord.Embed(title="Select a Problem", description="Choose a problem first, then select **Generate Test** or **Generate PDF**.", color=discord.Color.blurple())
         embed.set_footer(text=f"Found {len(problems)} problem(s). Test count can be adjusted below.")
         view.message = await send_func(embed=embed, view=view)
+        self.logger.info("Problem picker opened: user=%s problems=%s filter=%s", user_id, len(problems), action_filter)
 
     @commands.group(name="p", aliases=["prob"], invoke_without_command=True)
     async def problem_group(self, ctx: commands.Context):
+        self.logger.info("Problem group invoked by %s", ctx.author)
         if ctx.invoked_subcommand is None:
             await self._send_picker(ctx, 1, None)
 
     @problem_group.command(name="test", aliases=["gentest"])
     async def test_subcommand(self, ctx: commands.Context, *, args: Optional[str] = None):
         count, query = self._parse_test_args(args)
+        self.logger.info("Test command invoked by %s: count=%s query=%r", ctx.author, count, query)
         await self._send_picker(ctx, count, query, "test")
 
     @problem_group.command(name="pdf", aliases=["genpdf"])
     async def pdf_subcommand(self, ctx: commands.Context, *, query: Optional[str] = None):
+        self.logger.info("PDF command invoked by %s: query=%r", ctx.author, query)
         await self._send_picker(ctx, 1, query, "pdf")
 
     @commands.command(name="gentest")
@@ -413,14 +458,17 @@ class ProblemCog(commands.Cog):
 
     @p_slash.command(name="dashboard", description="Select a problem and generate tests or PDF")
     async def dashboard_slash(self, interaction: discord.Interaction):
+        self.logger.info("Slash dashboard invoked by %s", interaction.user)
         await self._send_picker(interaction, 1, None)
 
     @p_slash.command(name="test", description="Select a problem and generate test cases")
     async def test_slash(self, interaction: discord.Interaction, count: Optional[int] = 1, query: Optional[str] = None):
+        self.logger.info("Slash test invoked by %s: count=%s query=%r", interaction.user, count, query)
         await self._send_picker(interaction, count or 1, query, "test")
 
     @p_slash.command(name="pdf", description="Select a problem and generate its statement PDF")
     async def pdf_slash(self, interaction: discord.Interaction, query: Optional[str] = None):
+        self.logger.info("Slash PDF invoked by %s: query=%r", interaction.user, query)
         await self._send_picker(interaction, 1, query, "pdf")
 
     @staticmethod
