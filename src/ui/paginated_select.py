@@ -9,12 +9,14 @@ class PaginatedSelectView(discord.ui.View):
         user_id: int, 
         placeholder: str = "Select an item...", 
         timeout: float = 300.0,
-        on_select_callback: Optional[Callable[[str, discord.Interaction], Awaitable[None]]] = None
+        max_values: int = 1,
+        on_select_callback: Optional[Callable[[List[str], discord.Interaction], Awaitable[None]]] = None
     ):
         super().__init__(timeout=timeout)
         self.items = items
         self.user_id = user_id
         self.placeholder = placeholder
+        self.max_values = max(1, min(max_values, 25))
         self.on_select_callback = on_select_callback
         
         self.current_page = 0
@@ -22,8 +24,10 @@ class PaginatedSelectView(discord.ui.View):
         self.total_pages = math.ceil(len(self.items) / self.page_size) if self.items else 1
         
         self.selected_value: Optional[str] = None
+        self.selected_values: List[str] = []
         if len(self.items) == 1:
             self.selected_value = str(self.items[0]["value"])
+            self.selected_values = [self.selected_value]
 
         self.select_menu: Optional[discord.ui.Select] = None
         self.prev_button: Optional[discord.ui.Button] = None
@@ -44,7 +48,7 @@ class PaginatedSelectView(discord.ui.View):
         options = []
         for item in current_batch:
             val_str = str(item["value"])
-            is_default = (self.selected_value == val_str) or (len(self.items) == 1)
+            is_default = val_str in self.selected_values or (len(self.items) == 1)
             options.append(
                 discord.SelectOption(
                     label=str(item["label"])[:100],
@@ -60,7 +64,7 @@ class PaginatedSelectView(discord.ui.View):
         self.select_menu = discord.ui.Select(
             placeholder=f"{self.placeholder} (Page {self.current_page + 1}/{self.total_pages})",
             min_values=1,
-            max_values=1,
+            max_values=min(self.max_values, len(options)),
             options=options,
             row=0
         )
@@ -100,12 +104,17 @@ class PaginatedSelectView(discord.ui.View):
             await interaction.response.send_message("You cannot interact with this menu.", ephemeral=True)
             return
 
-        self.selected_value = self.select_menu.values[0]
+        start_idx = self.current_page * self.page_size
+        end_idx = start_idx + self.page_size
+        current_page_values = {str(item["value"]) for item in self.items[start_idx:end_idx]}
+        previous_page_values = [value for value in self.selected_values if value not in current_page_values]
+        self.selected_values = (previous_page_values + list(self.select_menu.values))[:self.max_values]
+        self.selected_value = self.selected_values[0]
         self._build_components()
         await interaction.response.edit_message(view=self)
 
         if self.on_select_callback:
-            await self.on_select_callback(self.selected_value, interaction)
+            await self.on_select_callback(self.selected_values, interaction)
 
     async def _handle_prev(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
