@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -174,19 +175,101 @@ class TestCountSelect(discord.ui.Select):
             await interaction.response.edit_message(view=self.view)
 
 
+class ProblemNameModal(discord.ui.Modal, title="Search problem name"):
+    name_input = discord.ui.TextInput(
+        label="Problem name",
+        placeholder="Enter a problem name...",
+        required=False,
+        max_length=100,
+    )
+
+    def __init__(self, search_view: "ProblemSearchView"):
+        super().__init__()
+        self.search_view = search_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        self.search_view.name_query = str(self.name_input.value or "").strip()
+        self.search_view.cog.logger.info(
+            "Problem name search entered by user %s: query=%r",
+            interaction.user,
+            self.search_view.name_query,
+        )
+        await interaction.response.edit_message(view=self.search_view)
+
+
+class ProblemTagSelect(discord.ui.Select):
+    def __init__(self, tags: List[str]):
+        options = [
+            discord.SelectOption(label=tag[:100], value=tag[:100])
+            for tag in tags[:25]
+        ]
+        super().__init__(
+            placeholder="Select tags (optional)...",
+            min_values=0,
+            max_values=min(len(options), 10),
+            options=options or [discord.SelectOption(label="No tags available", value="__none__")],
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.view.selected_tags = [tag for tag in self.values if tag != "__none__"]
+        self.view.cog.logger.info(
+            "Problem tags selected by user %s: tags=%s",
+            interaction.user,
+            self.view.selected_tags,
+        )
+        await interaction.response.edit_message(view=self.view)
+
+
+class ProblemSearchView(discord.ui.View):
+    def __init__(self, picker: "ProblemPickerView", tags: List[str]):
+        super().__init__(timeout=180)
+        self.picker = picker
+        self.cog = picker.cog
+        self.user_id = picker.user_id
+        self.selected_tags: List[str] = []
+        self.name_query = ""
+        self.add_item(ProblemTagSelect(tags))
+
+    @discord.ui.button(label="Enter Name", style=discord.ButtonStyle.secondary, row=1)
+    async def name_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot use this search.", ephemeral=True)
+            return
+        await interaction.response.send_modal(ProblemNameModal(self))
+
+    @discord.ui.button(label="Search", style=discord.ButtonStyle.primary, row=1)
+    async def search_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot use this search.", ephemeral=True)
+            return
+        filtered = self.picker.filter_problems(self.name_query, self.selected_tags)
+        self.cog.logger.info(
+            "Problem search applied by user %s: name=%r tags=%s matched=%s",
+            interaction.user,
+            self.name_query,
+            self.selected_tags,
+            len(filtered),
+        )
+        if not filtered:
+            await interaction.response.send_message("No problems matched your search.", ephemeral=True)
+            return
+        self.picker.set_problems(filtered)
+        self.picker._update_action_buttons()
+        await interaction.response.edit_message(content="Search applied to the problem list.", view=None)
+        if self.picker.message:
+            await self.picker.message.edit(view=self.picker)
+        self.stop()
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+
+
 class ProblemPickerView(PaginatedSelectView):
     def __init__(self, problems: List[Dict[str, Any]], initial_count: int, user_id: int, cog: "ProblemCog", action_filter: Optional[str] = None):
-        items = []
-        for problem in problems:
-            path = problem["path"]
-            parts = path.parts[-3:] if len(path.parts) >= 3 else path.parts
-            available = []
-            if problem.get("test_path"):
-                available.append("test")
-            if problem.get("pdf_path"):
-                available.append("PDF")
-            items.append({"label": problem["name"], "description": f"{' / '.join(parts)} | {' + '.join(available)}", "value": str(path)})
-
+        self.all_problems = list(problems)
+        items = self._build_items(problems)
         self.problems = {str(problem["path"]): problem for problem in problems}
         self.selected_problem_paths: List[str] = [str(problems[0]["path"])] if len(problems) == 1 else []
         self.test_count = max(1, min(40, initial_count))
@@ -199,7 +282,79 @@ class ProblemPickerView(PaginatedSelectView):
         self._released = False
         super().__init__(items, user_id, placeholder="Select up to 10 problems...", timeout=300, max_values=10, on_select_callback=self._handle_problem_select)
         self.remove_item(self.zip_button)
+        action_buttons = (
+            self.generate_test_button,
+            self.generate_pdf_button,
+            self.random_button,
+            self.search_button,
+            self.cancel_button,
+        )
+        for action_button in action_buttons:
+            self.remove_item(action_button)
+            action_button.row = 3
+        for action_button in action_buttons:
+            self.add_item(action_button)
         self._update_action_buttons()
+
+    @staticmethod
+    def _build_items(problems: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        items = []
+        for problem in problems:
+            path = problem["path"]
+            parts = path.parts[-3:] if len(path.parts) >= 3 else path.parts
+            available = []
+            if problem.get("test_path"):
+                available.append("test")
+            if problem.get("pdf_path"):
+                available.append("PDF")
+            items.append({"label": problem["name"], "description": f"{' / '.join(parts)} | {' + '.join(available)}", "value": str(path)})
+        return items
+
+    def set_problems(self, problems: List[Dict[str, Any]]):
+        self.items = self._build_items(problems)
+        self.problems = {str(problem["path"]): problem for problem in problems}
+        self.selected_problem_paths = []
+        self.selected_values = []
+        self.selected_value = None
+        self.current_page = 0
+        self.total_pages = max(1, (len(self.items) + self.page_size - 1) // self.page_size)
+        self._build_components()
+
+    def filter_problems(self, name_query: str, tags: List[str]) -> List[Dict[str, Any]]:
+        required_tags = {tag.casefold() for tag in tags}
+        candidates = [
+            problem for problem in self.all_problems
+            if required_tags.issubset({str(tag).casefold() for tag in problem.get("tags", [])})
+        ]
+        if not name_query:
+            return candidates
+        query = name_query.casefold()
+        direct_matches = [
+            problem for problem in candidates
+            if query in str(problem["name"]).casefold()
+            or query in str(problem["path"]).casefold()
+        ]
+        if direct_matches:
+            return direct_matches
+        names = {str(problem["name"]).casefold(): problem for problem in candidates}
+        close_names = difflib.get_close_matches(query, list(names), n=10, cutoff=0.45)
+        return [names[name] for name in close_names]
+
+    def get_search_tags(self) -> List[str]:
+        return sorted({str(tag).strip() for problem in self.all_problems for tag in problem.get("tags", []) if str(tag).strip()}, key=str.casefold)
+
+    @discord.ui.button(label="Search", style=discord.ButtonStyle.success, row=3)
+    async def search_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot use this search.", ephemeral=True)
+            return
+        self.cog.logger.info("Problem search opened by user %s", interaction.user)
+        search_view = ProblemSearchView(self, self.get_search_tags())
+        await interaction.response.send_message(
+            "Filter the problem list by name and/or tags, then click **Search**.",
+            view=search_view,
+            ephemeral=True,
+        )
 
     def _update_random_button(self):
         available_count = len(self.problems) - len(self.selected_problem_paths)
@@ -361,6 +516,7 @@ class ProblemPickerView(PaginatedSelectView):
         )
         self.remove_item(self.generate_pdf_button)
         self.remove_item(self.random_button)
+        self.remove_item(self.search_button)
         self.remove_item(self.generate_test_button)
         self.remove_item(self.cancel_button)
         self.add_item(TestCountSelect(
@@ -401,7 +557,7 @@ class ProblemPickerView(PaginatedSelectView):
         else:
             await self._generate_tests(interaction, export_zip=False)
 
-    @discord.ui.button(label="Generate PDF", style=discord.ButtonStyle.success, row=3)
+    @discord.ui.button(label="Generate PDF", style=discord.ButtonStyle.primary, row=3)
     async def generate_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         if not selected or any(not problem.get("pdf_path") for problem in selected):
@@ -464,7 +620,7 @@ class ProblemPickerView(PaginatedSelectView):
         self._update_action_buttons()
         await interaction.response.edit_message(view=self)
 
-    @discord.ui.button(label="ZIP", style=discord.ButtonStyle.secondary, row=3)
+    @discord.ui.button(label="ZIP", style=discord.ButtonStyle.secondary, row=4)
     async def zip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._generate_tests(interaction, export_zip=True)
 
