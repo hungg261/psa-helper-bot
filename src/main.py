@@ -1,4 +1,6 @@
 import asyncio
+import sys
+from ctypes import wintypes
 from pathlib import Path
 import discord
 from discord.ext import commands
@@ -7,12 +9,34 @@ import config
 from logging_config import configure_logging
 from services.variables_service import VariablesService
 
+
+def disable_windows_quick_edit() -> None:
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handles = (
+        kernel32.GetStdHandle(-10),
+        kernel32.GetStdHandle(-11),
+    )
+    for handle in handles:
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            continue
+        updated_mode = (mode.value | 0x0080) & ~0x0040
+        kernel32.SetConsoleMode(handle, updated_mode)
+
+
+disable_windows_quick_edit()
 logger = configure_logging()
 
 intents = discord.Intents.default()
 intents.message_content = True
 
 bot = commands.Bot(command_prefix={config.PREFIX, "."}, intents=intents)
+bot.shutdown_requested = False
 
 
 @bot.event
@@ -35,7 +59,7 @@ async def on_message(message: discord.Message):
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})", flush=True)
     logger.info("Logged in as %s (ID: %s)", bot.user, bot.user.id)
 
 async def load_extensions():
@@ -45,7 +69,7 @@ async def load_extensions():
         if not file.name.startswith("__"):
             module_name = f"cogs.{file.stem}"
             await bot.load_extension(module_name)
-            print(f"Loaded extensions {module_name}")
+            print(f"Loaded extensions {module_name}", flush=True)
             logger.info("Loaded extension: %s", module_name)
 
 @bot.command()
@@ -62,6 +86,7 @@ async def main():
     async with bot:
         await load_extensions()
         await bot.start(config.TOKEN)
+    return 0 if bot.shutdown_requested else 1
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

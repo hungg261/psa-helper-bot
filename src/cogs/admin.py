@@ -72,6 +72,7 @@ class AdminCog(commands.Cog):
     async def shutdown(self, ctx: commands.Context):
         await ctx.send("Shutting down the bot...")
         logger.info("Bot shutdown initiated by owner.")
+        self.bot.shutdown_requested = True
         await self.bot.close()
 
     @admin_group.command(name="update", hidden=True)
