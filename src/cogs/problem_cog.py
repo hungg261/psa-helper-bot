@@ -278,6 +278,23 @@ class ProblemSearchView(discord.ui.View):
             await self.picker.message.edit(embed=self.picker.get_picker_embed(), view=self.picker)
         self.stop()
 
+    @discord.ui.button(label="Clear selection", style=discord.ButtonStyle.danger, row=1)
+    async def clear_all_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot use this search.", ephemeral=True)
+            return
+
+        self.picker.selected_problem_paths = []
+        self.picker.selected_values = []
+        self.picker.selected_value = None
+        self.picker._build_components()
+        self.picker._update_action_buttons()
+        self.cog.logger.info("Problem selection cleared by user %s", interaction.user)
+
+        if self.picker.message:
+            await self.picker.message.edit(embed=self.picker.get_picker_embed(), view=self.picker)
+        await interaction.response.edit_message(content="Selected problems cleared. Filters remain unchanged.", view=self)
+
     async def on_timeout(self):
         for item in self.children:
             item.disabled = True
@@ -346,11 +363,20 @@ class ProblemPickerView(PaginatedSelectView):
         self._build_components()
         self._update_action_buttons()
 
+    def get_selected_problem_summary(self, limit: int = 8) -> str:
+        selected = [self.problems[path]["name"] for path in self.selected_problem_paths if path in self.problems]
+        if not selected:
+            return "No problems selected"
+        if len(selected) <= limit:
+            return ", ".join(selected)
+        return ", ".join(selected[:limit]) + ", ..."
+
     def get_picker_embed(self) -> discord.Embed:
         filtered = bool(self.applied_name_query or self.applied_tags)
+        selected_summary = self.get_selected_problem_summary()
         embed = discord.Embed(
             title="Select a Problem",
-            description="Choose a problem first, then select **Generate Test** or **Generate PDF**.",
+            description=f"Selected: {selected_summary}\n\nChoose a problem first, then select **Generate Test** or **Generate PDF**.",
             color=discord.Color.blurple(),
         )
         suffix = " (Filtered)" if filtered else ""
@@ -380,7 +406,7 @@ class ProblemPickerView(PaginatedSelectView):
     def get_search_tags(self) -> List[str]:
         return sorted({str(tag).strip() for problem in self.all_problems for tag in problem.get("tags", []) if str(tag).strip()}, key=str.casefold)
 
-    @discord.ui.button(label="Search", style=discord.ButtonStyle.success, row=3)
+    @discord.ui.button(label="Filter", style=discord.ButtonStyle.success, row=3)
     async def search_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("You cannot use this search.", ephemeral=True)
@@ -426,7 +452,7 @@ class ProblemPickerView(PaginatedSelectView):
         )
         self._update_action_buttons()
         try:
-            await interaction.message.edit(view=self)
+            await interaction.message.edit(embed=self.get_picker_embed(), view=self)
         except Exception:
             pass
 
@@ -655,7 +681,7 @@ class ProblemPickerView(PaginatedSelectView):
         self.selected_value = selected_path
         self._build_components()
         self._update_action_buttons()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=self.get_picker_embed(), view=self)
 
     @discord.ui.button(label="ZIP", style=discord.ButtonStyle.secondary, row=4)
     async def zip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
