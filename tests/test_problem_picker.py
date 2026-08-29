@@ -70,3 +70,19 @@ def test_active_process_view_has_cancel_and_rerun_buttons():
         assert "Cancel" in labels
 
     asyncio.run(run_test())
+
+
+def test_problem_picker_rejects_other_users_interactions():
+    async def run_test():
+        cog = SimpleNamespace(active_users=set(), active_picker_by_user={}, logger=DummyLogger())
+        picker = ProblemPickerView([{"path": Path("a/b/A.cpp"), "name": "A", "tags": [], "test_path": "a/b/A.cpp", "pdf_path": "a/b/A.pdf"}], 1, 123, cog)
+        async def send_message(*args, **kwargs):
+            return None
+
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=456),
+            response=SimpleNamespace(send_message=send_message),
+        )
+        assert await picker._ensure_owner(interaction) is False
+
+    asyncio.run(run_test())

@@ -454,10 +454,15 @@ class ProblemPickerView(PaginatedSelectView):
     def get_search_tags(self) -> List[str]:
         return sorted({str(tag).strip() for problem in self.all_problems for tag in problem.get("tags", []) if str(tag).strip()}, key=str.casefold)
 
+    async def _ensure_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot interact with this selection.", ephemeral=True)
+            return False
+        return True
+
     @discord.ui.button(label="Filter", style=discord.ButtonStyle.success, row=3)
     async def search_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("You cannot use this search.", ephemeral=True)
+        if not await self._ensure_owner(interaction):
             return
         self.cog.logger.info("Problem search opened by user %s", interaction.user)
         search_view = ProblemSearchView(self, self.get_search_tags())
@@ -522,6 +527,8 @@ class ProblemPickerView(PaginatedSelectView):
                 pass
 
     async def _generate_tests(self, interaction: discord.Interaction, export_zip: bool):
+        if not await self._ensure_owner(interaction):
+            return
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         problem = selected[0] if len(selected) == 1 else None
         if not selected or any(not item.get("test_path") for item in selected):
@@ -611,6 +618,8 @@ class ProblemPickerView(PaginatedSelectView):
             self.release_user()
 
     async def _open_test_setup(self, interaction: discord.Interaction):
+        if not await self._ensure_owner(interaction):
+            return
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         problem = selected[0] if len(selected) == 1 else None
         if not selected or any(not item.get("test_path") for item in selected):
@@ -664,6 +673,8 @@ class ProblemPickerView(PaginatedSelectView):
 
     @discord.ui.button(label="Generate Test", style=discord.ButtonStyle.primary, row=3)
     async def generate_test_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._ensure_owner(interaction):
+            return
         if not self.test_setup_open:
             await self._open_test_setup(interaction)
         else:
@@ -671,6 +682,8 @@ class ProblemPickerView(PaginatedSelectView):
 
     @discord.ui.button(label="Generate PDF", style=discord.ButtonStyle.primary, row=3)
     async def generate_pdf_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._ensure_owner(interaction):
+            return
         selected = [self.problems[path] for path in self.selected_problem_paths if path in self.problems]
         if not selected or any(not problem.get("pdf_path") for problem in selected):
             self.cog.logger.warning("PDF generation rejected: user=%s selected_count=%s", interaction.user, len(selected))
@@ -709,6 +722,8 @@ class ProblemPickerView(PaginatedSelectView):
 
     @discord.ui.button(label="Random", style=discord.ButtonStyle.secondary, row=3)
     async def random_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._ensure_owner(interaction):
+            return
         available_paths = [
             path for path in self.problems
             if path not in self.selected_problem_paths
@@ -734,10 +749,14 @@ class ProblemPickerView(PaginatedSelectView):
 
     @discord.ui.button(label="ZIP", style=discord.ButtonStyle.secondary, row=4)
     async def zip_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._ensure_owner(interaction):
+            return
         await self._generate_tests(interaction, export_zip=True)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=3)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._ensure_owner(interaction):
+            return
         self.cog.logger.info("Problem operation canceled: user=%s", interaction.user)
         self.release_user()
         for item in self.children:
