@@ -110,7 +110,7 @@ class General(commands.Cog):
         view.add_item(btn_host)
         view.add_item(btn_net)
 
-        await ctx.send("Select an option below to view system details:", view=view)
+        await ctx.send("Made by `hungg261` :heart:\nSelect an option below to view system details:", view=view)
 
     
     @commands.command(name="say", help="Make the bot say something (Owner only)", hidden=True)
