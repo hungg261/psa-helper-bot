@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.cogs.problem_cog import ProblemPickerView, ProblemSearchView
+from src.cogs.problem_cog import ActiveProcessActionView, ProblemPickerView, ProblemSearchView
 
 
 class DummyLogger:
@@ -23,7 +23,7 @@ def test_get_picker_embed_shows_selected_problems_in_order():
     ]
 
     async def run_test():
-        view = ProblemPickerView(problems, 1, 123, SimpleNamespace(logger=DummyLogger()))
+        view = ProblemPickerView(problems, 1, 123, SimpleNamespace(logger=DummyLogger(), active_picker_by_user={}))
         view.selected_problem_paths = [
             str(problems[0]["path"]),
             str(problems[1]["path"]),
@@ -45,12 +45,28 @@ def test_search_view_has_more_and_clear_all_buttons():
     ]
 
     async def run_test():
-        picker = ProblemPickerView(problems, 1, 123, SimpleNamespace(logger=DummyLogger()))
+        picker = ProblemPickerView(problems, 1, 123, SimpleNamespace(logger=DummyLogger(), active_picker_by_user={}))
         picker.selected_problem_paths = [str(problems[0]["path"]), str(problems[1]["path"])]
         search_view = ProblemSearchView(picker, [])
 
         labels = {child.label for child in search_view.children if hasattr(child, "label")}
         assert "Search" in labels
         assert "Clear selection" in labels
+
+    asyncio.run(run_test())
+
+
+def test_active_process_view_has_cancel_and_rerun_buttons():
+    async def run_test():
+        cog = SimpleNamespace(
+            active_users=set(),
+            active_picker_by_user={},
+            cancel_active_process=lambda user_id: None,
+            _send_picker=lambda *args, **kwargs: None,
+        )
+        view = ActiveProcessActionView(cog, 123, source=SimpleNamespace(), initial_count=1)
+        labels = {child.label for child in view.children if hasattr(child, "label")}
+        assert "Cancel & Rerun" in labels
+        assert "Cancel" in labels
 
     asyncio.run(run_test())

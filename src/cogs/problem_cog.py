@@ -231,6 +231,53 @@ class ProblemTagSelect(discord.ui.Select):
         )
 
 
+class ActiveProcessActionView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "ProblemCog",
+        user_id: int,
+        source,
+        initial_count: int,
+        query: Optional[str] = None,
+        action_filter: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.user_id = user_id
+        self.source = source
+        self.initial_count = initial_count
+        self.query = query
+        self.action_filter = action_filter
+        self.tags = tags or []
+
+    @discord.ui.button(label="Cancel & Rerun", style=discord.ButtonStyle.primary)
+    async def rerun_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot manage this active process.", ephemeral=True)
+            return
+
+        self.cog.cancel_active_process(self.user_id)
+        await interaction.response.edit_message(
+            content="Current process canceled. Reopening the problem selector...",
+            view=None,
+        )
+        await self.cog._send_picker(self.source, self.initial_count, self.query, self.action_filter, self.tags)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("You cannot manage this active process.", ephemeral=True)
+            return
+
+        self.cog.cancel_active_process(self.user_id)
+        await interaction.response.edit_message(content="Current process canceled.", view=None)
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+
+
 class ProblemSearchView(discord.ui.View):
     def __init__(self, picker: "ProblemPickerView", tags: List[str]):
         super().__init__(timeout=180)
@@ -317,6 +364,7 @@ class ProblemPickerView(PaginatedSelectView):
         self.message: Optional[discord.Message] = None
         self._released = False
         super().__init__(items, user_id, placeholder="Select up to 10 problems...", timeout=300, max_values=10, on_select_callback=self._handle_problem_select)
+        self.cog.active_picker_by_user[self.user_id] = self
         self.remove_item(self.zip_button)
         action_buttons = (
             self.generate_test_button,
@@ -460,6 +508,7 @@ class ProblemPickerView(PaginatedSelectView):
         if not self._released:
             self._released = True
             self.cog.active_users.discard(self.user_id)
+            self.cog.active_picker_by_user.pop(self.user_id, None)
 
     async def on_timeout(self):
         self.cog.logger.info("Problem picker timed out for user %s", self.user_id)
@@ -701,11 +750,20 @@ class ProblemCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.active_users: Set[int] = set()
+        self.active_picker_by_user: Dict[int, "ProblemPickerView"] = {}
         self.logger = logging.getLogger("psa_helper_bot")
         self.logger.info("Problem cog initialized")
 
     def check_user_active(self, user_id: int) -> bool:
         return user_id in self.active_users
+
+    def cancel_active_process(self, user_id: int) -> Optional["ProblemPickerView"]:
+        active_view = self.active_picker_by_user.pop(user_id, None)
+        self.active_users.discard(user_id)
+        if active_view is not None:
+            active_view.stop()
+            active_view.release_user()
+        return active_view
 
     def _merge_problems(self, archive_path: str, query: Optional[str], tags: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         merged: Dict[str, Dict[str, Any]] = {}
@@ -789,7 +847,12 @@ class ProblemCog(commands.Cog):
             send_func = source.send
         if self.check_user_active(user_id):
             self.logger.warning("Problem picker rejected for active user: user=%s", user_id)
-            await send_func(":x: You already have an active process running. Please finish or cancel it first.")
+            action_view = ActiveProcessActionView(self, user_id, source, initial_count, query, action_filter, tags)
+            message = ":x: You already have an active process running. Please finish or cancel it first."
+            if isinstance(source, discord.Interaction):
+                await send_func(message, view=action_view, ephemeral=True)
+            else:
+                await send_func(message, view=action_view)
             return
         archive_path = ProblemService.get_archive_path()
         if not archive_path:
