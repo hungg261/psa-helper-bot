@@ -2,7 +2,13 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+import os
+import zipfile
+from tempfile import TemporaryDirectory
+
+from src.cogs.admin import AdminCog
 from src.cogs.problem_cog import ActiveProcessActionView, ProblemPickerView, ProblemSearchView
+from services.variables_service import VariablesService
 
 
 class DummyLogger:
@@ -76,6 +82,7 @@ def test_problem_picker_rejects_other_users_interactions():
     async def run_test():
         cog = SimpleNamespace(active_users=set(), active_picker_by_user={}, logger=DummyLogger())
         picker = ProblemPickerView([{"path": Path("a/b/A.cpp"), "name": "A", "tags": [], "test_path": "a/b/A.cpp", "pdf_path": "a/b/A.pdf"}], 1, 123, cog)
+
         async def send_message(*args, **kwargs):
             return None
 
@@ -86,3 +93,62 @@ def test_problem_picker_rejects_other_users_interactions():
         assert await picker._ensure_owner(interaction) is False
 
     asyncio.run(run_test())
+
+
+def test_admin_builds_zip_for_log_files_and_rejects_too_large_files():
+    admin = AdminCog(SimpleNamespace())
+    with TemporaryDirectory() as temp_dir:
+        logs_dir = Path(temp_dir) / "logs"
+        logs_dir.mkdir()
+
+        (logs_dir / "first.log").write_text("first log line\n", encoding="utf-8")
+        (logs_dir / "second.log").write_text("second log line\n", encoding="utf-8")
+
+        zip_path = admin._build_logs_zip(logs_dir)
+        assert zip_path is not None
+        assert zipfile.is_zipfile(zip_path)
+        os.remove(zip_path)
+
+        max_allowed = 25 * 1024 * 1024
+        huge_path = logs_dir / "huge.log"
+        huge_path.write_bytes(b"x" * (max_allowed + 1))
+
+        assert admin._build_logs_zip(logs_dir) is None
+
+
+def test_admin_get_accepts_log_and_variable_requests():
+    admin = AdminCog(SimpleNamespace())
+    original_path = VariablesService._path
+    with TemporaryDirectory() as temp_dir:
+        variables_path = Path(temp_dir) / "variables.json"
+        variables_path.write_text('{"debug": "1", "owner": "admin"}\n', encoding="utf-8")
+        VariablesService._path = variables_path
+
+        async def run_test():
+            sent_messages = []
+
+            async def send(message=None, **kwargs):
+                if message is not None:
+                    sent_messages.append(message)
+                elif kwargs:
+                    sent_messages.append(str(kwargs))
+
+            ctx = SimpleNamespace(send=send)
+
+            admin._get_logs_dir = lambda: Path(temp_dir) / "logs-empty"
+            await admin.get_logs.callback(admin, ctx, "logs")
+            assert any("No log files available" in message for message in sent_messages)
+
+            admin._get_logs_dir = lambda: Path(temp_dir) / "logs-empty"
+            await admin.get_logs.callback(admin, ctx, "var:debug")
+            assert any("debug" in message and "1" in message for message in sent_messages)
+
+            admin._get_logs_dir = lambda: Path(temp_dir) / "logs-empty"
+            await admin.get_logs.callback(admin, ctx, "var:missing")
+            assert any("does not exist" in message for message in sent_messages)
+
+            await admin.get_logs.callback(admin, ctx, "bad")
+            assert any("Invalid" in message and "log" in message and "var:" in message for message in sent_messages)
+
+        asyncio.run(run_test())
+    VariablesService._path = original_path

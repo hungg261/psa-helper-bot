@@ -4,8 +4,11 @@ import json
 import asyncio
 import logging
 import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import List, Dict, Any
+import discord
 from discord.ext import commands
 from services.command_runner import run_command
 from services.variables_service import VariablesService
@@ -14,8 +17,49 @@ logger = logging.getLogger(__name__)
 
 
 class AdminCog(commands.Cog):
+    MAX_LOG_ZIP_SIZE = 25 * 1024 * 1024
+
     def __init__(self, bot):
         self.bot = bot
+
+    def _get_logs_dir(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "data" / "logs"
+
+    def _build_logs_zip(self, logs_dir: Path) -> str | None:
+        if not logs_dir.exists():
+            return None
+
+        log_files = sorted(logs_dir.glob("*.log"))
+        if not log_files:
+            return None
+
+        total_size = sum(path.stat().st_size for path in log_files)
+        if total_size > self.MAX_LOG_ZIP_SIZE:
+            return None
+
+        temp_file = tempfile.NamedTemporaryFile(prefix="psa_logs_", suffix=".zip", delete=False)
+        zip_path = Path(temp_file.name)
+        temp_file.close()
+
+        try:
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for log_file in log_files:
+                    archive.write(log_file, arcname=log_file.name)
+        except Exception:
+            try:
+                zip_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+        if zip_path.stat().st_size > self.MAX_LOG_ZIP_SIZE:
+            try:
+                zip_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+        return str(zip_path)
 
     async def _run_git_cmd(self, cwd: str, *args: str):
         if not cwd or not os.path.exists(cwd):
@@ -207,6 +251,45 @@ class AdminCog(commands.Cog):
             f"```"
         )
         await status_msg.edit(content=summary)
+
+    @admin_group.command(name="get", hidden=True)
+    @commands.is_owner()
+    async def get_logs(self, ctx: commands.Context, target: str = ""):
+        target = (target or "").strip()
+        normalized = target.lower()
+
+        if normalized in {"log", "logs"}:
+            logs_dir = self._get_logs_dir()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = self._build_logs_zip(logs_dir)
+            if not zip_path:
+                await ctx.send(":x: No log files available or the combined log archive is too large to upload to Discord.")
+                return
+
+            try:
+                await ctx.send(content="Log archive:", file=discord.File(zip_path, filename=Path(zip_path).name))
+            finally:
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+            return
+
+        if normalized.startswith("var:"):
+            var_name = normalized.split(":", 1)[1].strip()
+            if not var_name:
+                await ctx.send("Invalid variable lookup. Usage: `.admin get var:<variable_name>`")
+                return
+
+            variable_data = VariablesService._load()
+            if var_name not in variable_data:
+                await ctx.send(f":x: Variable `{var_name}` does not exist in `./data/variables.json`.")
+                return
+
+            await ctx.send(f"Variable `{var_name}` = `{variable_data[var_name]}`")
+            return
+
+        await ctx.send("Invalid target. Usage: `.admin get <args>`")
 
     @admin_group.command(name="restart", hidden=True)
     @commands.is_owner()
